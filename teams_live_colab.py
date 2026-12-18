@@ -2,10 +2,10 @@
 聲影筆記 Teams 即時翻譯伺服器 — Google Colab 免費 GPU 版（$0 API 費用）
 結合 faster-whisper (turbo, 常駐 GPU) + Ollama (Qwen2.5, 常駐 GPU) + FastAPI + Cloudflare Quick Tunnel
 內建：
-  - Teams 風格「即時滾動修正模式（Rolling Partial → Final）」：邊講邊約每 1 秒動態改寫字幕與翻譯，停頓自動定稿
-  - 啟動時同步預熱 Whisper + Ollama 進 GPU 並驗證實際 VRAM 狀態
-  - 單通道智慧防塞車（Backpressure）與 20 秒超時保護，徹底杜絕排隊 6、7
-  - 收音抗底噪門檻調整 ＋ 每句語音／翻譯／網路毫秒拆解診斷
+  - Teams 風格「即時滾動修正模式（Rolling Partial → Final）」：邊講邊動態改寫字幕與翻譯，停頓自動定稿
+  - 多人會議防混亂模式：自適應快速切句（微停頓即換行）、低信心／跳針雜訊過濾、隔離跨講者上下文污染、插話專用口譯提示
+  - 啟動時同步預熱 Whisper + Ollama 進 GPU 並驗證實際 VRAM 狀態 + Cloudflare 網址就緒確認
+  - 單通道智慧防塞車（Backpressure）與超時保護，徹底杜絕排隊 6、7
   - 支援免安裝 Chrome/Edge 兩行置頂子母字幕視窗 與 Windows 原生 WASAPI 工具
 """
 
@@ -45,7 +45,7 @@ _runtime_diag = {"gpu_name": "偵測中", "has_cuda": False, "ollama_device": "�
 _cuda_preloaded = False
 
 HALLUCINATION_PATTERNS = [
-    r"^(thank you\.?|thanks for watching\.?|bye\.?|you\.?|okay\.?)$",
+    r"^(thank you\.?|thanks for watching\.?|bye\.?|you\.?|okay\.?|yeah\.?|uh\.?|um\.?)$",
     r"^(請不吝點讚|感謝觀看|謝謝收看|字幕由|訂閱頻道|謝謝大家觀看|支持明鏡|amara\.org)",
     r"^[\s\.,!\?。，！？…~\-]+$",
 ]
@@ -92,6 +92,54 @@ def is_hallucination(text: str) -> bool:
         if re.search(pat, t, re.I):
             return True
     return False
+
+
+def dedupe_stutter(text: str) -> str:
+    """Clean repeated phrase loops caused by overlapping voices (e.g. 'we need we need we need')."""
+    if not text:
+        return ""
+    # Collapse 3+ repeated short Chinese/English phrases
+    cleaned = re.sub(r"(\b[\w']+(?:\s+[\w']+){0,3}\b)(?:\s*,?\s*\1){2,}", r"\1", text, flags=re.I)
+    cleaned = re.sub(r"([\u4e00-\u9fff]{2,6})(?:[，,\s]*\1){2,}", r"\1", cleaned)
+    return cleaned.strip()
+
+
+def filter_reliable_segments(raw_segs, multi_speaker: bool) -> tuple[str, bool]:
+    """
+    Filter out low-confidence, silence, or hallucination-loop Whisper segments
+    common during simultaneous multi-speaker crosstalk.
+    Returns (cleaned_text, is_high_confidence).
+    """
+    logprob_floor = -1.05 if multi_speaker else -1.25
+    kept_texts = []
+    kept_logprobs = []
+
+    for seg in raw_segs:
+        txt = (getattr(seg, "text", "") or "").strip()
+        if not txt:
+            continue
+        no_speech = getattr(seg, "no_speech_prob", None)
+        avg_lp = getattr(seg, "avg_logprob", None)
+        comp_ratio = getattr(seg, "compression_ratio", None)
+
+        if no_speech is not None and no_speech > 0.72:
+            continue
+        if comp_ratio is not None and comp_ratio > 2.2:
+            continue
+        if avg_lp is not None and avg_lp < logprob_floor:
+            continue
+
+        kept_texts.append(txt)
+        if avg_lp is not None:
+            kept_logprobs.append(float(avg_lp))
+
+    merged = dedupe_stutter(" ".join(kept_texts).strip())
+    if not merged or is_hallucination(merged):
+        return "", False
+
+    mean_lp = (sum(kept_logprobs) / len(kept_logprobs)) if kept_logprobs else -0.5
+    high_conf = mean_lp > -0.75 and len(merged) >= 4
+    return merged, high_conf
 
 
 def decode_wav_bytes_to_float32(wav_bytes: bytes) -> tuple[np.ndarray, int]:
@@ -188,20 +236,26 @@ def ollama_translate_line(
     hotwords: str = "",
     prev_context: str = "",
     is_partial: bool = False,
+    multi_speaker: bool = True,
 ) -> str:
     zh_label = "簡體中文" if target_zh == "zh-CN" else "繁體中文（台灣慣用語）"
+    multi_rule = (
+        "若原文有多人插話或語句跳躍，請優先翻出清晰主語意，不同人的發言用「／」分隔，忽略重複雜訊、不要硬拼。"
+        if multi_speaker
+        else ""
+    )
+
     if is_partial:
-        # Ultra-short prompt for sub-second streaming partial revisions
         hw_note = f"保留英文：{hotwords}。" if hotwords else ""
-        prompt = f"{hw_note}直接口譯成{zh_label}（只輸出譯文，不加引號或解說）：{text}"
+        prompt = f"{hw_note}{multi_rule}直接口譯成{zh_label}（只輸出譯文，不加引號或解說）：{text}"
         num_predict = 120
         timeout_sec = 12
     else:
-        ctx_note = f"前文：{prev_context[-100:]}\n" if prev_context else ""
+        ctx_note = f"前文：{prev_context[-100:]}\n" if (prev_context and not multi_speaker) else ""
         hw_note = f"專有名詞保留英文：{hotwords}\n" if hotwords else ""
         prompt = (
             f"{hw_note}{ctx_note}"
-            f"翻成自然精準的「{zh_label}」，只輸出譯文本身，不要引號或解說，公司與縮寫（如 Via, SI, API）保留英文。\n"
+            f"翻成自然精準的「{zh_label}」，只輸出譯文本身，不要引號或解說，公司與縮寫（如 Via, SI, API）保留英文。{multi_rule}\n"
             f"原文：{text}"
         )
         num_predict = 180
@@ -334,7 +388,7 @@ LIVE_HTML = r"""<!DOCTYPE html>
     .btn-danger { background: rgba(239,68,68,0.16); color: #fca5a5; border-color: rgba(239,68,68,0.4); }
     .wrap {
       max-width: 1180px; margin: 0 auto; padding: 18px 20px 36px;
-      display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 18px;
+      display: grid; grid-template-columns: 345px minmax(0, 1fr); gap: 18px;
     }
     @media (max-width: 860px) { .wrap { grid-template-columns: 1fr; } }
     .card {
@@ -345,13 +399,15 @@ LIVE_HTML = r"""<!DOCTYPE html>
       padding: 12px 16px; border-bottom: 1px solid var(--border);
       font-weight: 600; font-size: 13.5px; display: flex; justify-content: space-between; align-items: center;
     }
-    .card-b { padding: 14px 16px; display: flex; flex-direction: column; gap: 11px; }
+    .card-b { padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
     label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
     select, input[type="text"] {
       width: 100%; padding: 8px 10px; border-radius: 7px;
       border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px;
     }
-    .row-chk { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+    .row-chk { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; cursor: pointer; }
+    .row-chk input { margin-top: 3px; }
+    .inline-hint { font-size: 11.5px; color: #fcd34d; line-height: 1.45; }
     .meter-wrap { position: relative; height: 9px; border-radius: 99px; background: var(--bg); overflow: hidden; }
     .meter-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.08s linear; }
     .meter-gate { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--warn); }
@@ -407,7 +463,7 @@ LIVE_HTML = r"""<!DOCTYPE html>
     <div class="brand">
       <span id="status-dot" class="dot ok"></span>
       <div>
-        <h1>聲影筆記 — Teams 即時滾動翻譯字幕（類 Teams 動態修正版）</h1>
+        <h1>聲影筆記 — Teams 即時滾動翻譯字幕（多人會議防混亂版）</h1>
         <div id="status-sub" class="sub">正在檢查 Colab GPU 與模型狀態...</div>
       </div>
     </div>
@@ -423,7 +479,7 @@ LIVE_HTML = r"""<!DOCTYPE html>
   <main class="wrap">
     <aside class="card">
       <div class="card-h">
-        <span>音訊擷取與即時修正設定</span>
+        <span>音訊擷取與多人防亂設定</span>
         <span id="latency-badge" class="sub">-- ms</span>
       </div>
       <div class="card-b">
@@ -432,7 +488,7 @@ LIVE_HTML = r"""<!DOCTYPE html>
           1. 點下方「開始擷取 Teams 聲音」<br>
           2. 選 <strong>「整個螢幕 (Entire Screen)」</strong><br>
           3. <strong>務必勾選左下角「同時分享系統音訊」</strong> → 按分享<br>
-          （說話時每 ~1 秒原地動態改寫翻譯，停頓即鎖定定稿）
+          （說話時每 ~1 秒原地動態改寫，多人插話自動快速切句）
         </div>
 
         <button id="btn-start" class="btn btn-primary" type="button" style="justify-content:center; padding:11px;">
@@ -453,13 +509,30 @@ LIVE_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
 
+        <label class="row-chk">
+          <input id="chk-multi" type="checkbox" checked />
+          <span><strong>👥 多人會議防混亂模式（推薦）</strong><br><span class="sub">微停頓快速切句、過濾重疊亂碼、隔離跨人上下文污染</span></span>
+        </label>
+
         <label class="field">
           字幕更新模式
           <select id="sel-mode">
             <option value="streaming" selected>✨ 即時滾動修正（類 Teams・每 ~1 秒動態改寫）</option>
-            <option value="sentence">逐句定稿模式（省頻寬・講完停頓才翻）</option>
+            <option value="sentence">逐句定稿模式（最穩定・講完停頓才翻）</option>
           </select>
         </label>
+
+        <label class="field">
+          對方主要語言
+          <select id="sel-lang">
+            <option value="auto" selected>自動偵測（中英日韓皆可）</option>
+            <option value="en">英文（English → 繁中・多人英文會議推薦鎖定）</option>
+            <option value="ja">日文（日本語 → 繁中）</option>
+            <option value="ko">韓文（한국어 → 繁中）</option>
+            <option value="zh">中英夾雜（保留原字）</option>
+          </select>
+        </label>
+        <div id="lang-lock-hint" class="inline-hint">💡 多人容易搶話時，若已知會議主要是英文，建議上方直接改選「英文」，可防止插話瞬間誤跳成其他語言亂碼。</div>
 
         <label class="field">
           收音抗底噪門檻（沒人說話時橘線若一直被超過請調高）
@@ -473,17 +546,6 @@ LIVE_HTML = r"""<!DOCTYPE html>
         <label class="row-chk">
           <input id="chk-mic" type="checkbox" />
           <span>同時收錄我的麥克風（雙向都翻）</span>
-        </label>
-
-        <label class="field">
-          對方主要語言
-          <select id="sel-lang">
-            <option value="auto" selected>自動偵測（推薦・中英日韓皆可）</option>
-            <option value="en">英文（English → 繁中）</option>
-            <option value="ja">日文（日本語 → 繁中）</option>
-            <option value="ko">韓文（한국어 → 繁中）</option>
-            <option value="zh">中英夾雜（保留原字）</option>
-          </select>
         </label>
 
         <label class="field">
@@ -505,10 +567,10 @@ LIVE_HTML = r"""<!DOCTYPE html>
         </label>
 
         <label class="field">
-          單句最長換行秒數（講者完全不停頓時自動切下一行）
+          單句最長換行秒數（多人模式會自動縮短至 5 秒內切句）
           <select id="sel-chunk">
-            <option value="6.0">較快換行（6 秒）</option>
-            <option value="8.0" selected>標準換行（8 秒・推薦）</option>
+            <option value="5.0">快速換行（5 秒）</option>
+            <option value="8.0" selected>標準換行（8 秒）</option>
             <option value="11.0">長句模式（11 秒）</option>
           </select>
         </label>
@@ -534,8 +596,7 @@ LIVE_HTML = r"""<!DOCTYPE html>
   <script>
     (() => {
       const TARGET_SR = 16000;
-      const PARTIAL_STEP_SEC = 0.85;  // Refresh live draft every ~0.85s of new speech
-      const SILENCE_COMMIT_MS = 750;  // Pause duration to finalize & lock current line
+      const PARTIAL_STEP_SEC = 0.85;
       const MAX_BUFFER_SEC = 13.0;
 
       let running = false;
@@ -568,6 +629,14 @@ LIVE_HTML = r"""<!DOCTYPE html>
       }
       $("sel-gate").addEventListener("change", updateGateMarker);
       updateGateMarker();
+
+      function updateLangHint() {
+        const show = $("chk-multi").checked && $("sel-lang").value === "auto";
+        $("lang-lock-hint").classList.toggle("hidden", !show);
+      }
+      $("chk-multi").addEventListener("change", updateLangHint);
+      $("sel-lang").addEventListener("change", updateLangHint);
+      updateLangHint();
 
       async function checkHealth() {
         try {
@@ -656,7 +725,7 @@ LIVE_HTML = r"""<!DOCTYPE html>
         if (pz) pz.textContent = (zh || orig || "") + (isDraft ? " ▌" : "");
       }
 
-      function getOrCreateDraftCard(uid, timeStr) {
+      function getOrCreateDraftCard(uid) {
         let el = document.getElementById(`utt-${uid}`);
         if (!el) {
           el = document.createElement("div");
@@ -668,7 +737,7 @@ LIVE_HTML = r"""<!DOCTYPE html>
         return el;
       }
 
-      function renderLiveUpdate(uid, orig, zh, lang, startSec, durSec, diagText, totalMs, isPartial) {
+      function renderLiveUpdate(uid, orig, zh, lang, startSec, durSec, diagText, totalMs, isPartial, highConf) {
         const timeStr = fmtClock(startSec);
         $("latency-badge").textContent = `${totalMs} ms`;
         $("prev-line").textContent = prevFinalDisplay ? `上一句：${prevFinalDisplay}` : "";
@@ -694,7 +763,7 @@ LIVE_HTML = r"""<!DOCTYPE html>
         }
         updatePip(prevFinalDisplay, orig, zh, isPartial);
 
-        const card = getOrCreateDraftCard(uid, timeStr);
+        const card = getOrCreateDraftCard(uid);
         card.className = isPartial ? "item draft-card" : "item";
         card.querySelector(".m-left").textContent = `[${timeStr}] ${lang || ""}${isPartial ? " · 即時修正中..." : ""}`;
         card.querySelector(".m-right").textContent = diagText;
@@ -713,7 +782,12 @@ LIVE_HTML = r"""<!DOCTYPE html>
         if (!isPartial) {
           records.push({ time: timeStr, startSec, endSec: startSec + durSec, original: orig, translation: zh, lang });
           prevFinalDisplay = zh || orig;
-          prevContext = (prevContext + " " + orig).slice(-240);
+          // Only feed high-confidence non-crosstalk utterances into prevContext to avoid cascade poisoning
+          if (highConf && !$("chk-multi").checked) {
+            prevContext = (prevContext + " " + orig).slice(-240);
+          } else if ($("chk-multi").checked) {
+            prevContext = "";
+          }
         }
       }
 
@@ -732,6 +806,7 @@ LIVE_HTML = r"""<!DOCTYPE html>
         const durSec = samplesCount / TARGET_SR;
         if (durSec < 0.65) return;
 
+        const isMulti = $("chk-multi").checked;
         const wavBlob = encodeWav16k(chunksSnapshot);
         const fd = new FormData();
         fd.append("audio", wavBlob, "chunk.wav");
@@ -739,8 +814,9 @@ LIVE_HTML = r"""<!DOCTYPE html>
         fd.append("target_zh", $("sel-zh").value);
         fd.append("translate", $("chk-translate").checked ? "true" : "false");
         fd.append("hotwords", $("inp-hotwords").value.trim());
-        fd.append("prev_context", prevContext.slice(-140));
+        fd.append("prev_context", isMulti ? "" : prevContext.slice(-140));
         fd.append("is_partial", isPartial ? "true" : "false");
+        fd.append("multi_speaker", isMulti ? "true" : "false");
         fd.append("last_text", lastDraftText);
         fd.append("last_translation", lastDraftZh);
 
@@ -765,17 +841,15 @@ LIVE_HTML = r"""<!DOCTYPE html>
             const netMs = Math.max(0, totalMs - (data.latency_ms || (asrMs + llmMs)));
             const diagText = `語音 ${asrMs}ms · 翻譯 ${llmMs}ms · 網路 ${netMs}ms`;
             if (isPartial) {
-              // Ignore stale partial if utterance already finalized
               if (uid === utteranceId) {
                 lastDraftText = data.original;
                 lastDraftZh = data.translation || "";
-                renderLiveUpdate(uid, data.original, data.translation || "", data.language || "", startSec, durSec, diagText, totalMs, true);
+                renderLiveUpdate(uid, data.original, data.translation || "", data.language || "", startSec, durSec, diagText, totalMs, true, Boolean(data.high_confidence));
               }
             } else {
-              renderLiveUpdate(uid, data.original, data.translation || "", data.language || "", startSec, durSec, diagText, totalMs, false);
+              renderLiveUpdate(uid, data.original, data.translation || "", data.language || "", startSec, durSec, diagText, totalMs, false, Boolean(data.high_confidence));
             }
           } else if (!isPartial) {
-            // Remove empty draft card if final pass determined it was noise/hallucination
             const emptyCard = document.getElementById(`utt-${uid}`);
             if (emptyCard && emptyCard.classList.contains("draft-card")) emptyCard.remove();
           }
@@ -800,12 +874,22 @@ LIVE_HTML = r"""<!DOCTYPE html>
           return;
         }
         const bufferedSec = bufferedSamples / TARGET_SR;
-        const maxUttSec = parseFloat($("sel-chunk").value || "8.0");
+        const isMulti = $("chk-multi").checked;
+        const userMaxSec = parseFloat($("sel-chunk").value || "8.0");
+        const maxUttSec = isMulti ? Math.min(userMaxSec, 5.0) : userMaxSec;
         const isStreaming = $("sel-mode").value === "streaming";
+
+        // Adaptive silence threshold: cut quickly on micro-pauses during rapid multi-speaker handoffs
+        let commitSilenceMs = 750;
+        if (isMulti) {
+          commitSilenceMs = bufferedSec >= 3.2 ? 350 : 550;
+        } else if (bufferedSec >= 5.0) {
+          commitSilenceMs = 500;
+        }
 
         const shouldFinalize =
           forceFinal ||
-          (silenceMs >= SILENCE_COMMIT_MS && bufferedSec >= 0.85) ||
+          (silenceMs >= commitSilenceMs && bufferedSec >= 0.85) ||
           bufferedSec >= maxUttSec;
 
         if (shouldFinalize) {
@@ -1074,14 +1158,16 @@ async def transcribe_chunk(
     hotwords: str = Form(""),
     prev_context: str = Form(""),
     is_partial: str = Form("false"),
+    multi_speaker: str = Form("true"),
     last_text: str = Form(""),
     last_translation: str = Form(""),
 ):
     t0 = time.time()
     partial_mode = is_partial.lower() == "true"
+    multi_mode = multi_speaker.lower() == "true"
     wav_bytes = await audio.read()
     if len(wav_bytes) < 2000:
-        return {"original": "", "translation": "", "language": "", "is_partial": partial_mode, "asr_ms": 0, "llm_ms": 0, "latency_ms": 0}
+        return {"original": "", "translation": "", "language": "", "is_partial": partial_mode, "high_confidence": False, "asr_ms": 0, "llm_ms": 0, "latency_ms": 0}
 
     try:
         audio_arr, _ = decode_wav_bytes_to_float32(wav_bytes)
@@ -1089,13 +1175,13 @@ async def transcribe_chunk(
         return JSONResponse({"error": f"音訊解碼失敗：{exc}"}, status_code=400)
 
     if audio_arr.size < 4000 or float(np.sqrt(np.mean(audio_arr ** 2))) < 0.004:
-        return {"original": "", "translation": "", "language": "", "is_partial": partial_mode, "asr_ms": 0, "llm_ms": 0, "latency_ms": 0}
+        return {"original": "", "translation": "", "language": "", "is_partial": partial_mode, "high_confidence": False, "asr_ms": 0, "llm_ms": 0, "latency_ms": 0}
 
     lang_arg = None if source_lang in ("auto", "zh-en", "") else source_lang
     prompt_parts = []
     if hotwords:
         prompt_parts.append(f"Key terms: {hotwords}.")
-    if prev_context:
+    if prev_context and not multi_mode:
         prompt_parts.append(prev_context[-120:])
     init_prompt = " ".join(prompt_parts).strip() or None
 
@@ -1109,29 +1195,35 @@ async def transcribe_chunk(
             "beam_size": 1 if partial_mode else 3,
             "without_timestamps": partial_mode,
             "condition_on_previous_text": False,
+            "compression_ratio_threshold": 2.2,
+            "no_speech_threshold": 0.65,
         }
         if not partial_mode:
-            kwargs["vad_parameters"] = {"min_silence_duration_ms": 300}
-        if hotwords and "hotwords" in inspect.signature(model.transcribe).parameters:
+            kwargs["vad_parameters"] = {"min_silence_duration_ms": 250 if multi_mode else 300}
+
+        sig_params = inspect.signature(model.transcribe).parameters
+        if hotwords and "hotwords" in sig_params:
             kwargs["hotwords"] = hotwords
+        kwargs = {k: v for k, v in kwargs.items() if k in sig_params}
 
         try:
             segs, info = model.transcribe(audio_arr, **kwargs)
             detected_lang = getattr(info, "language", "") or ""
-            text = " ".join((s.text or "").strip() for s in segs if (s.text or "").strip()).strip()
+            text, high_conf = filter_reliable_segments(segs, multi_speaker=multi_mode)
         except Exception:
             model, _ = get_live_whisper(DEFAULT_WHISPER_MODEL, force_cpu=True)
             segs, info = model.transcribe(audio_arr, **kwargs)
             detected_lang = getattr(info, "language", "") or ""
-            text = " ".join((s.text or "").strip() for s in segs if (s.text or "").strip()).strip()
+            text, high_conf = filter_reliable_segments(segs, multi_speaker=multi_mode)
     asr_ms = int((time.time() - t_asr) * 1000)
 
-    if is_hallucination(text):
+    if not text:
         return {
             "original": "",
             "translation": "",
             "language": detected_lang,
             "is_partial": partial_mode,
+            "high_confidence": False,
             "asr_ms": asr_ms,
             "llm_ms": 0,
             "latency_ms": int((time.time() - t0) * 1000),
@@ -1144,7 +1236,6 @@ async def transcribe_chunk(
     llm_ms = 0
     want_translate = translate.lower() == "true"
     if want_translate:
-        # Instant cache hit: if text matches previous draft, reuse translation with 0ms LLM latency
         if last_text and text.strip() == last_text.strip() and last_translation.strip():
             translation = last_translation.strip()
         else:
@@ -1159,6 +1250,7 @@ async def transcribe_chunk(
                         hotwords=hotwords,
                         prev_context=prev_context,
                         is_partial=partial_mode,
+                        multi_speaker=multi_mode,
                     )
                 except Exception:
                     translation = last_translation or ""
@@ -1171,6 +1263,7 @@ async def transcribe_chunk(
         "translation": translation,
         "language": detected_lang,
         "is_partial": partial_mode,
+        "high_confidence": high_conf,
         "asr_ms": asr_ms,
         "llm_ms": llm_ms,
         "latency_ms": int((time.time() - t0) * 1000),
@@ -1192,7 +1285,7 @@ async def summarize_endpoint(payload: dict):
 
 
 def launch_with_cloudflare_tunnel(port: int = 8000):
-    """Pre-warm Whisper + Ollama on GPU, verify VRAM usage, start Uvicorn and Cloudflare Quick Tunnel."""
+    """Pre-warm Whisper + Ollama on GPU, verify VRAM, start Uvicorn and wait for Cloudflare DNS readiness."""
     print("🔥 [1/2] 正在預熱即時語音模型 (faster-whisper turbo) 到 GPU...")
     try:
         _, dev = get_live_whisper(DEFAULT_WHISPER_MODEL)
@@ -1232,8 +1325,17 @@ def launch_with_cloudflare_tunnel(port: int = 8000):
         m = re.search(r"(https://[a-z0-9-]+\.trycloudflare\.com)", line)
         if m:
             public_url = m.group(1)
+            print("⏳ 正在等待 Cloudflare DNS 生效（約 3–8 秒，避免剛點開顯示找不到網站）...", flush=True)
+            for _ in range(10):
+                try:
+                    r = requests.get(f"{public_url}/api/health", timeout=2)
+                    if r.ok:
+                        break
+                except Exception:
+                    time.sleep(1)
+
             print("\n" + "=" * 68)
-            print("🎉 Teams 即時滾動翻譯伺服器已啟動！（類 Teams 動態修正版・100% 免費）")
+            print("🎉 Teams 即時滾動翻譯伺服器已啟動！（多人防混亂版・100% 免費）")
             print(f"   硬體診斷：{_runtime_diag['gpu_name']} ｜ Whisper: {_whisper_state['device']} ｜ Ollama: {_runtime_diag['ollama_device']}")
             print(f"👉 零安裝瀏覽器字幕網址（用 Chrome / Edge 開啟）：\n   {public_url}")
             print("=" * 68 + "\n", flush=True)
