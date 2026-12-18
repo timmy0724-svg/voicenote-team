@@ -1,47 +1,215 @@
 # =====================================================================
 # 聲影筆記 VoiceNote Studio — 團隊共用專屬詞彙表（glossary.txt）
+# 產業預設模板：Data Center Switch（資料中心交換器 / AI 網路架構）
 # =====================================================================
 # 只要在 GitHub 直接編輯並 Commit 本檔案，全團隊的「錄音／錄影逐字稿」與
-# 「Teams 即時翻譯」就會自動同步（點介面上的「🔄 重新同步詞庫」可免重啟生效）！
+# 「Teams 即時翻譯」就會自動同步（點介面上的「🔄 重新同步」免重啟生效）！
 #
-# 支援 3 種超簡單寫法（每行一筆，# 開頭為註解）：
-#
-# 【寫法 1】純專有名詞／英文縮寫（加強 Whisper 辨識、翻譯時保留英文原字）
-#   Via
-#   SI
-#   API
-#
-# 【寫法 2】常見語音誤聽自動糾正（左邊誤聽字 => 右邊正確詞；多個誤聽可用 | 分隔）
-#   密亞 | 維亞 | 必亞 => Via
-#   艾斯愛 => SI
-#   A批愛 => API
-#
-# 【寫法 3】指定中文翻法或術語補充（統一翻譯與會議重點的用詞）
-#   SI = 系統整合商 (SI)
-#   OKR = OKR（目標與關鍵結果）
+# 支援 3 種寫法（每行一筆，# 開頭為註解）：
+#   1. 純專有名詞／縮寫：      SONiC
+#   2. 誤聽自動糾正（0ms）：   密亞 | 維亞 => Via
+#   3. 翻譯與會議重點用語：    Spine-Leaf = Spine-Leaf（骨幹－葉節點架構）
 # =====================================================================
 
-# --- 1. 常用英文專有名詞與品牌縮寫（直接往下新增即可） ---
+# --- 1. 核心高頻專有名詞（排在最前面優先強化 Whisper 辨識與保留英文） ---
+# [網路作業系統與開源架構]
+SONiC
+SAI
+ONIE
+NOS
+OCP
+FRR
+BGP
+EVPN
+VXLAN
+ECMP
+MC-LAG
+MLAG
+LACP
+gNMI
+gNOI
+SNMP
+Telemetry
+PTP
+SyncE
+IPMI
+Redfish
+
+# [AI 算力網路與無損乙太網]
+RDMA
+RoCE
+RoCEv2
+PFC
+ECN
+DCQCN
+VOQ
+Lossless
+Ultra Ethernet
+UEC
+InfiniBand
+
+# [交換器硬體、高速介面與光電模組]
+ToR
+EoR
+MoR
+Spine-Leaf
+Spine
+Leaf
+ASIC
+SerDes
+QSFP-DD
+QSFP28
+QSFP56
+QSFP112
+OSFP
+SFP28
+Transceiver
+Optics
+DAC
+AEC
+AOC
+LPO
+CPO
+DSP
+Retimer
+Breakout
+400G
+800G
+1.6T
+SR8
+DR8
+FR4
+LR4
+BMC
+CPLD
+FPGA
+PCIe
+I2C
+Airflow
+Thermal
+PSU
+
+# [主流晶片與產業生態系]
+Broadcom
+Tomahawk
+Tomahawk 5
+Tomahawk 6
+Jericho
+Jericho 3
+Ramon
+Marvell
+Teralynx
+NVIDIA
+Spectrum-X
+Cisco
+Silicon One
+Arista
+Accton
+Edgecore
+Celestica
+
+# [硬體開發、量產與商務常用]
 Via
 SI
-API
-OKR
-KPI
+ODM
+OEM
+JDM
+NPI
+EVT
+DVT
+PVT
+MP
+BOM
+RMA
+EOL
+PCN
 POC
 UAT
 SLA
-SaaS
-Cloud
+RFQ
+RFP
+API
+CLI
+OKR
+KPI
 Teams
 Colab
 
-# --- 2. 常見語音誤聽自動替換規則（0 毫秒即時修正） ---
+# --- 2. 常見語音誤聽自動替換規則（0 毫秒即時修正，不影響正常中文） ---
 密亞 | 維亞 | 必亞 => Via
 艾斯愛 | 埃斯愛 => SI
 A批愛 | ㄟ批愛 => API
+索尼克 | 桑尼克 | 索妮克 => SONiC
+色德斯 | 瑟德斯 | 塞德斯 | 瑟迪斯 | 蛇德斯 => SerDes
+艾西克 | 埃西克 | A西克 => ASIC
+Q S F P D D | QSFP DD | qsfpdd => QSFP-DD
+O S F P | 歐SFP => OSFP
+V X LAN | V叉LAN | vxlan => VXLAN
+roce v2 | RoCE v2 | rocev2 => RoCEv2
+M C LAG | mc lag | mclag => MC-LAG
+spine leaf | Spine Leaf => Spine-Leaf
+top of rack => ToR
+end of row => EoR
+tomahawk 5 | Tomahawk5 => Tomahawk 5
+tomahawk 6 | Tomahawk6 => Tomahawk 6
+jericho 3 | Jericho3 => Jericho 3
+spectrum-x | spectrum x => Spectrum-X
+g N M I | gnmi => gNMI
+p c i e | PCI-E => PCIe
+d c q c n => DCQCN
+e v p n => EVPN
+r d m a => RDMA
+b g p => BGP
+e c m p => ECMP
+l a c p => LACP
+o n i e => ONIE
+i p m i => IPMI
 
-# --- 3. 翻譯與會議重點指定用語對照 ---
+# --- 3. 翻譯與會議重點指定用語對照（避免機器直譯失真） ---
 Via = Via（保留英文原名，不音譯）
 SI = SI（系統整合商）
+SONiC = SONiC（開源網路作業系統）
+SAI = SAI（交換器抽象介面）
+ONIE = ONIE（開源網路安裝環境）
+NOS = NOS（網路作業系統）
+OCP = OCP（開放運算計畫）
+ToR = ToR（機櫃頂端交換器）
+EoR = EoR（列端交換器）
+Spine-Leaf = Spine-Leaf（骨幹－葉節點架構）
+ASIC = ASIC（交換器主晶片）
+SerDes = SerDes（高速串列／解串器）
+QSFP-DD = QSFP-DD（高密度高速光模組封裝）
+OSFP = OSFP（八通道小型可插拔封裝）
+Transceiver = 光收發模組 (Transceiver)
+Optics = 光模組 (Optics)
+DAC = DAC（高速直連銅纜）
+AEC = AEC（主動式銅纜）
+AOC = AOC（主動式光纜）
+LPO = LPO（線性驅動可插拔光模組）
+CPO = CPO（共同封裝光學）
+Breakout = Breakout（埠口分接／一分多線纜）
+RDMA = RDMA（遠端直接記憶體存取）
+RoCEv2 = RoCEv2（乙太網 RDMA 協定）
+PFC = PFC（優先權流量控制）
+ECN = ECN（顯式壅塞通知）
+Lossless = 無損網路 (Lossless)
+VOQ = VOQ（虛擬輸出佇列）
+ECMP = ECMP（等價多路徑路由）
+EVPN = EVPN（乙太網虛擬私有網路）
+VXLAN = VXLAN（虛擬擴展區域網路）
+MC-LAG = MC-LAG（跨設備鏈路聚合）
+BMC = BMC（基板管理控制器）
+Port Flap = 埠口閃斷 (Port Flap)
+Link Up = 鏈路連通 (Link Up)
+Link Down = 鏈路斷線 (Link Down)
+Throughput = 吞吐量 (Throughput)
+Oversubscription = 收斂比／超額認購比 (Oversubscription)
+Thermal = 散熱設計 (Thermal)
+Airflow = 風道方向（前吹後／後吹前）
+EVT = EVT（工程驗證測試）
+DVT = DVT（設計驗證測試）
+PVT = PVT（生產驗證測試）
+BOM = BOM（物料清單）
+RMA = RMA（退貨維修授權）
 POC = POC（概念驗證）
 UAT = UAT（使用者驗收測試）
