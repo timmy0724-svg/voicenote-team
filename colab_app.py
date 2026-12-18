@@ -29,6 +29,14 @@ from opencc import OpenCC
 
 OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_LLM_MODEL = os.environ.get("VOICENOTE_OLLAMA_MODEL", "qwen2.5:7b")
+GLOSSARY_URL = os.environ.get(
+    "VOICENOTE_GLOSSARY_URL",
+    "https://raw.githubusercontent.com/timmy0724-svg/voicenote-team/main/glossary.txt",
+)
+GLOSSARY_EDIT_URL = os.environ.get(
+    "VOICENOTE_GLOSSARY_EDIT_URL",
+    "https://github.com/timmy0724-svg/voicenote-team/edit/main/glossary.txt",
+)
 OUTPUT_DIR = Path(tempfile.gettempdir()) / "voicenote_exports"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -37,6 +45,151 @@ cc_tw2s = OpenCC("tw2s")
 
 _whisper_cache = {"name": None, "model": None, "device": None}
 _cuda_libs_preloaded = False
+_glossary_cache = None
+
+
+# -------------------- Team Glossary Auto-Sync --------------------
+
+def parse_glossary_text(raw: str) -> dict:
+    """
+    Parse team glossary.txt supporting 3 simple formats:
+      1. Plain term(s):       Via
+      2. Mishearing fix:      密亞 | 維亞 => Via
+      3. Translation note:    SI = SI（系統整合商）
+    """
+    terms = []
+    replacements = []
+    notes = []
+
+    for raw_line in (raw or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=>" in line:
+            left, right = line.split("=>", 1)
+            target = right.strip()
+            if not target:
+                continue
+            terms.append(target)
+            for alias in left.split("|"):
+                src = alias.strip()
+                if src and src.lower() != target.lower():
+                    replacements.append((src, target))
+        elif "=" in line:
+            left, right = line.split("=", 1)
+            term = left.strip()
+            note = right.strip()
+            if term:
+                terms.append(term)
+                if note:
+                    notes.append(f"{term} = {note}")
+        else:
+            for item in re.split(r"[,，、;；]+", line):
+                cleaned = item.strip()
+                if cleaned:
+                    terms.append(cleaned)
+
+    # Deduplicate preserving order
+    seen_terms = set()
+    uniq_terms = []
+    for t in terms:
+        k = t.lower()
+        if k not in seen_terms:
+            seen_terms.add(k)
+            uniq_terms.append(t)
+
+    seen_rep = set()
+    uniq_replacements = []
+    for src, dst in replacements:
+        k = src.lower()
+        if k not in seen_rep:
+            seen_rep.add(k)
+            uniq_replacements.append((src, dst))
+    # Longer source phrases first so multi-char fixes match before substrings
+    uniq_replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
+
+    seen_notes = set()
+    uniq_notes = []
+    for n in notes:
+        k = n.lower()
+        if k not in seen_notes:
+            seen_notes.add(k)
+            uniq_notes.append(n)
+
+    return {
+        "terms": uniq_terms,
+        "replacements": uniq_replacements,
+        "notes": uniq_notes,
+    }
+
+
+def apply_glossary_replacements(text: str, replacements: list[tuple[str, str]]) -> str:
+    """Apply deterministic 0ms mishearing fixes with ASCII-boundary safety for mixed CJK/English text."""
+    if not text or not replacements:
+        return text
+    out = text
+    for src, dst in replacements:
+        if not src:
+            continue
+        prefix = r"(?<![A-Za-z0-9_])" if re.match(r"^[A-Za-z0-9_]", src) else ""
+        suffix = r"(?![A-Za-z0-9_])" if re.search(r"[A-Za-z0-9_]$", src) else ""
+        pattern = prefix + re.escape(src) + suffix
+        out = re.sub(pattern, lambda _m, d=dst: d, out, flags=re.IGNORECASE)
+    return out
+
+
+def load_team_glossary(force_refresh: bool = False) -> dict:
+    """Fetch team glossary.txt from GitHub (with cache-buster) and fallback to local file."""
+    global _glossary_cache
+    if _glossary_cache is not None and not force_refresh:
+        return _glossary_cache
+
+    raw_text = ""
+    loaded_from = "尚未載入（離線或無詞彙）"
+
+    if GLOSSARY_URL:
+        try:
+            sep = "&" if "?" in GLOSSARY_URL else "?"
+            url = f"{GLOSSARY_URL}{sep}t={int(time.time())}"
+            resp = requests.get(url, timeout=6, headers={"Cache-Control": "no-cache"})
+            if resp.ok and resp.text.strip():
+                raw_text = resp.text
+                loaded_from = "GitHub 團隊詞庫"
+        except Exception:
+            pass
+
+    if not raw_text:
+        candidates = [Path("glossary.txt")]
+        file_ref = globals().get("__file__")
+        if file_ref:
+            candidates.append(Path(file_ref).resolve().parent / "glossary.txt")
+        for p in candidates:
+            if p.exists():
+                try:
+                    raw_text = p.read_text(encoding="utf-8")
+                    loaded_from = f"本地檔案 ({p.name})"
+                    break
+                except Exception:
+                    pass
+
+    parsed = parse_glossary_text(raw_text)
+    loaded_at = time.strftime("%H:%M:%S")
+    n_t = len(parsed["terms"])
+    n_r = len(parsed["replacements"])
+    n_n = len(parsed["notes"])
+    if n_t or n_r or n_n:
+        summary = f"✅ 已同步（{n_t} 個詞彙 · {n_r} 條誤聽糾正 · {n_n} 條翻譯對照｜{loaded_from} {loaded_at}）"
+    else:
+        summary = f"ℹ️ 目前未載入團隊詞彙（{loaded_from}）"
+
+    parsed.update({
+        "loaded_from": loaded_from,
+        "loaded_at": loaded_at,
+        "summary_text": summary,
+        "edit_url": GLOSSARY_EDIT_URL,
+    })
+    _glossary_cache = parsed
+    return parsed
 
 
 def preload_nvidia_cuda_libs():
@@ -107,12 +260,17 @@ def resolve_uploaded_path(media_file) -> str:
     return getattr(media_file, "name", "") or str(media_file)
 
 
-def extract_hotwords(context_prompt: str, file_name: str = "") -> str:
+def extract_hotwords(context_prompt: str, file_name: str = "", extra_terms: list[str] | None = None) -> str:
     """Extract clean English/proper-noun terms for faster-whisper hotwords boosting."""
     tokens = []
     if context_prompt:
         for item in re.split(r"[,，、;；\n]+", context_prompt):
             cleaned = item.strip()
+            if cleaned and len(cleaned) <= 40:
+                tokens.append(cleaned)
+    if extra_terms:
+        for item in extra_terms:
+            cleaned = (item or "").strip()
             if cleaned and len(cleaned) <= 40:
                 tokens.append(cleaned)
     if file_name:
@@ -128,7 +286,7 @@ def extract_hotwords(context_prompt: str, file_name: str = "") -> str:
         if key not in seen:
             seen.add(key)
             uniq.append(t)
-    return " ".join(uniq[:30])
+    return " ".join(uniq[:40])
 
 
 def has_substantial_english(text: str) -> bool:
@@ -347,6 +505,7 @@ def transcribe_audio(
     context_prompt: str,
     target_zh: str,
     file_name: str = "",
+    glossary: dict | None = None,
 ):
     import torch
 
@@ -359,8 +518,11 @@ def transcribe_audio(
     # For code-switching ("zh-en"), keep language=None so Whisper doesn't force English words into Chinese phonetics
     lang_arg = None if source_lang in ("auto", "zh-en") else source_lang
 
+    g_terms = (glossary or {}).get("terms") or []
+    g_replacements = (glossary or {}).get("replacements") or []
     user_ctx = (context_prompt or "").strip()
-    hotwords_str = extract_hotwords(user_ctx, file_name)
+    hotwords_str = extract_hotwords(user_ctx, file_name, extra_terms=g_terms)
+    combined_hint_terms = ", ".join(dict.fromkeys(([t.strip() for t in re.split(r"[,，、;；\n]+", user_ctx) if t.strip()] + g_terms)[:25]))
 
     if source_lang == "zh-en":
         bilingual_hint = (
@@ -368,15 +530,15 @@ def transcribe_audio(
             "請忠實保留講者說的 English words、品牌與技術縮寫（例如 Via, SI, API, Project, OKR, Schedule），"
             "不要把英文音譯成中文字；中文部分請使用繁體中文與標點符號。"
         )
-        init_prompt = f"{bilingual_hint} 關鍵詞彙：{user_ctx}" if user_ctx else bilingual_hint
+        init_prompt = f"{bilingual_hint} 關鍵詞彙：{combined_hint_terms}" if combined_hint_terms else bilingual_hint
     elif source_lang == "zh" and target_zh == "zh-TW":
         hint = "以下是繁體中文逐字稿，若講者夾雜 English 專有名詞請保留英文原字。"
-        init_prompt = f"{hint} {user_ctx}".strip()
+        init_prompt = f"{hint} {combined_hint_terms}".strip()
     elif source_lang == "auto":
         # Neutral bilingual-safe prompt that preserves English terms without forcing Chinese-only decoding
-        init_prompt = f"Keep English words and technical terms in English. {user_ctx}".strip() if user_ctx else ""
+        init_prompt = f"Keep English words and technical terms in English. {combined_hint_terms}".strip() if combined_hint_terms else ""
     else:
-        init_prompt = user_ctx
+        init_prompt = combined_hint_terms
 
     attempts = []
     if torch.cuda.is_available():
@@ -394,6 +556,9 @@ def transcribe_audio(
             segs, lang, dur = _run_whisper_pass(
                 audio_array, mid, dev, ctype, lang_arg, init_prompt, hotwords_str, target_zh
             )
+            if g_replacements:
+                for seg in segs:
+                    seg["text"] = apply_glossary_replacements(seg["text"], g_replacements)
             return segs, lang, dur, f"{mid} ({dev}/{ctype})"
         except Exception as exc:
             last_err = exc
@@ -469,6 +634,7 @@ def proofread_bilingual_segments_ollama(
     llm_model: str,
     context_prompt: str = "",
     file_name: str = "",
+    glossary: dict | None = None,
     progress_cb=None,
 ) -> list[dict]:
     """
@@ -482,7 +648,17 @@ def proofread_bilingual_segments_ollama(
     zh_label = "簡體中文" if target_zh == "zh-CN" else "繁體中文"
     batch_size = 18
     total = len(segments)
-    vocab_hint = f"檔案名稱：{file_name}\n" + (f"已知專有名詞／英文詞彙：{context_prompt}\n" if context_prompt else "")
+    g_terms = (glossary or {}).get("terms") or []
+    g_notes = (glossary or {}).get("notes") or []
+    g_replacements = (glossary or {}).get("replacements") or []
+    vocab_parts = [f"檔案名稱：{file_name}"]
+    if context_prompt:
+        vocab_parts.append(f"本次補充專有名詞：{context_prompt}")
+    if g_terms:
+        vocab_parts.append(f"團隊詞彙表專有名詞（請保留正確英文／大小寫）：{', '.join(g_terms[:50])}")
+    if g_notes:
+        vocab_parts.append("團隊術語對照：\n" + "\n".join(f"- {n}" for n in g_notes[:30]))
+    vocab_hint = "\n".join(vocab_parts) + "\n"
 
     sys_prompt = (
         f"你是專業的中英雙語會議逐字稿校對員。你的任務是修正語音辨識（ASR）的同音誤聽，特別是「英文單字／縮寫／品牌名被誤辨識成中文諧音字」的情況（例如 Via 被誤寫成 密亞／維亞、SI 被誤寫成 艾斯愛、API 被誤寫成 A批愛）。\n"
@@ -511,7 +687,10 @@ def proofread_bilingual_segments_ollama(
                 val = parsed.get(str(i))
                 if isinstance(val, str) and val.strip():
                     # Preserve English characters untouched while normalizing Chinese script
-                    seg["text"] = convert_chinese_script(val.strip(), target_zh)
+                    cleaned_val = convert_chinese_script(val.strip(), target_zh)
+                    if g_replacements:
+                        cleaned_val = apply_glossary_replacements(cleaned_val, g_replacements)
+                    seg["text"] = cleaned_val
         except Exception:
             # Keep original ASR text if a batch fails to parse
             continue
@@ -524,6 +703,7 @@ def translate_segments_ollama(
     target_zh: str,
     llm_model: str,
     detected_lang: str,
+    glossary: dict | None = None,
     progress_cb=None,
 ) -> list[dict]:
     """Batch-translate non-Chinese or English-heavy segments to Chinese while keeping pure-Chinese segments fast."""
@@ -547,6 +727,14 @@ def translate_segments_ollama(
     batch_size = 15
     total = len(indices_to_translate)
 
+    g_terms = (glossary or {}).get("terms") or []
+    g_notes = (glossary or {}).get("notes") or []
+    glossary_block = ""
+    if g_terms:
+        glossary_block += f"團隊專有名詞（請保留原文或依下表翻譯）：{', '.join(g_terms[:45])}\n"
+    if g_notes:
+        glossary_block += "指定翻譯對照表（請嚴格遵循）：\n" + "\n".join(f"- {n}" for n in g_notes[:30]) + "\n"
+
     for b_start in range(0, total, batch_size):
         batch_idxs = indices_to_translate[b_start : b_start + batch_size]
         if progress_cb:
@@ -554,6 +742,7 @@ def translate_segments_ollama(
 
         items_obj = {str(i): segments[seg_i]["text"] for i, seg_i in enumerate(batch_idxs)}
         prompt = (
+            f"{glossary_block}"
             f"請將以下 JSON 物件中每個編號對應的逐字稿，自然流暢地翻譯為「{zh_label}」（公司名、產品名與常見縮寫如 SI/API/Via 可保留英文）。\n"
             f"請嚴格回傳相同編號鍵值（\"0\" 到 \"{len(batch_idxs) - 1}\"）的 JSON 物件，不要遺漏項目。\n\n"
             f"{json.dumps(items_obj, ensure_ascii=False, indent=2)}"
@@ -572,7 +761,7 @@ def translate_segments_ollama(
         except Exception:
             lines_in = "\n".join(f"[{i}] {segments[seg_i]['text']}" for i, seg_i in enumerate(batch_idxs))
             raw = ollama_chat(
-                f"請將下列每行文字翻譯成{zh_label}，保留 [編號] 開頭，每行一句：\n\n{lines_in}",
+                f"{glossary_block}請將下列每行文字翻譯成{zh_label}，保留 [編號] 開頭，每行一句：\n\n{lines_in}",
                 model_name=llm_model,
             )
             for line in raw.splitlines():
@@ -590,10 +779,22 @@ def summarize_meeting_ollama(
     target_zh: str,
     llm_model: str,
     context_prompt: str = "",
+    glossary: dict | None = None,
     progress_cb=None,
 ) -> dict:
     ensure_ollama_model(llm_model)
     zh_label = "簡體中文" if target_zh == "zh-CN" else "繁體中文（台灣慣用語）"
+
+    g_terms = (glossary or {}).get("terms") or []
+    g_notes = (glossary or {}).get("notes") or []
+    glossary_ctx_parts = []
+    if context_prompt:
+        glossary_ctx_parts.append(f"背景與專有名詞參考：{context_prompt}")
+    if g_terms:
+        glossary_ctx_parts.append(f"團隊詞彙表專有名詞：{', '.join(g_terms[:50])}")
+    if g_notes:
+        glossary_ctx_parts.append("團隊指定術語對照：\n" + "\n".join(f"- {n}" for n in g_notes[:30]))
+    ctx_block = ("\n" + "\n".join(glossary_ctx_parts) + "\n") if glossary_ctx_parts else ""
 
     transcript_lines = []
     for seg in segments:
@@ -608,7 +809,7 @@ def summarize_meeting_ollama(
             if progress_cb:
                 progress_cb(0.80 + 0.10 * (idx / len(chunks)), f"會議較長，正在分段整理重點（{idx + 1}/{len(chunks)}）...")
             note = ollama_chat(
-                f"請以「{zh_label}」摘錄這段會議逐字稿的重要討論（保留關鍵時間戳 [HH:MM:SS] 與英文專有名詞）、決議事項與待辦事項（含負責人與期限）：\n\n{chunk}",
+                f"{ctx_block}請以「{zh_label}」摘錄這段會議逐字稿的重要討論（保留關鍵時間戳 [HH:MM:SS] 與英文專有名詞）、決議事項與待辦事項（含負責人與期限）：\n\n{chunk}",
                 model_name=llm_model,
             )
             mini_notes.append(note)
@@ -631,7 +832,6 @@ def summarize_meeting_ollama(
   ]
 }"""
 
-    ctx_block = f"\n背景與專有名詞參考：{context_prompt}\n" if context_prompt else ""
     prompt = (
         f"請根據以下會議內容，使用「{zh_label}」整理專業會議紀錄（英文品牌、縮寫與專有名詞請保留原文），並嚴格輸出符合此結構的 JSON：\n"
         f"{schema_hint}\n{ctx_block}\n【會議內容】\n{source_for_final}"
@@ -871,6 +1071,20 @@ def create_app():
     ollama_ok, installed_models = check_ollama_available()
     default_llm = installed_models[0] if installed_models else DEFAULT_LLM_MODEL
     llm_choices = list(dict.fromkeys([default_llm, "qwen2.5:7b", "qwen2.5:3b", "gemma3:4b"]))
+    init_glossary = load_team_glossary(force_refresh=True)
+
+    def format_glossary_md(g: dict) -> str:
+        preview = ", ".join(g.get("terms", [])[:12])
+        preview_line = f"\n> 常用詞預覽：`{preview}`{' ...' if len(g.get('terms', [])) > 12 else ''}" if preview else ""
+        return (
+            f"📚 **團隊共用詞彙表（`glossary.txt`）**：{g.get('summary_text', '')}  \n"
+            f"[✏️ 前往 GitHub 編輯詞彙表]({g.get('edit_url', GLOSSARY_EDIT_URL)})（改完點下方「重新同步」免重啟生效）"
+            f"{preview_line}"
+        )
+
+    def reload_glossary_ui():
+        g = load_team_glossary(force_refresh=True)
+        return format_glossary_md(g)
 
     def run_pipeline(
         media_file,
@@ -897,6 +1111,7 @@ def create_app():
         file_name = Path(file_path).name
         t0 = time.time()
         wav_path = None
+        glossary = load_team_glossary(force_refresh=False)
 
         try:
             progress(0.06, desc="1/5 正在抽取音軌（支援所有錄音／錄影格式）...")
@@ -904,7 +1119,13 @@ def create_app():
 
             progress(0.18, desc=f"2/5 正在使用 faster-whisper ({whisper_model}) 產生中英原樣逐字稿...")
             segments, detected_lang, duration_sec, used_whisper = transcribe_audio(
-                wav_path, whisper_model, source_lang, context_prompt, target_zh, file_name=file_name
+                wav_path,
+                whisper_model,
+                source_lang,
+                context_prompt,
+                target_zh,
+                file_name=file_name,
+                glossary=glossary,
             )
             if not segments:
                 return None, "⚠️ 檔案中未偵測到清晰語音，請確認錄音音量或更換檔案。", "", "", None, ""
@@ -921,6 +1142,7 @@ def create_app():
                     llm_model=llm_model,
                     context_prompt=context_prompt,
                     file_name=file_name,
+                    glossary=glossary,
                     progress_cb=lambda frac, msg: progress(0.45 + 0.17 * frac, desc=msg),
                 )
 
@@ -931,6 +1153,7 @@ def create_app():
                     target_zh=target_zh,
                     llm_model=llm_model,
                     detected_lang=detected_lang,
+                    glossary=glossary,
                     progress_cb=lambda frac, msg: progress(0.64 + 0.14 * frac, desc=msg),
                 )
 
@@ -942,6 +1165,7 @@ def create_app():
                     target_zh=target_zh,
                     llm_model=llm_model,
                     context_prompt=context_prompt,
+                    glossary=glossary,
                     progress_cb=lambda frac, msg: progress(frac, desc=msg),
                 )
 
@@ -970,6 +1194,7 @@ def create_app():
                 f"檔案長度 **{format_hms(duration_sec)}**｜"
                 f"偵測語言 **{detected_lang}**｜"
                 f"語音引擎 `{used_whisper}`｜"
+                f"團隊詞庫 **{len(glossary.get('terms', []))}** 詞｜"
                 f"共 **{len(segments)}** 段逐字稿"
                 + (f"｜偵測講者：{', '.join(speakers_found)}" if enable_diarize else "")
             )
@@ -1002,7 +1227,7 @@ def create_app():
         gr.Markdown(
             f"""
             # 🎙️ 聲影筆記 VoiceNote Studio（100% 免費開源版）
-            **完全免 API 費用**：支援**中英夾雜原樣保留**（講中文寫繁中、講英文留英文），搭配 Colab 本地免費 `Ollama` 修正同音誤聽、中文翻譯與結構化會議重點整理。  
+            **完全免 API 費用**：支援**中英夾雜原樣保留**（講中文寫繁中、講英文留英文）＋ **GitHub 團隊詞彙表自動同步**，搭配 Colab 本地免費 `Ollama` 修正同音誤聽、中文翻譯與結構化會議重點整理。  
             {gpu_info} ｜ Ollama 狀態：{'✅ 已連線' if ollama_ok else '⚠️ 未啟動'}
             """
         )
@@ -1015,7 +1240,9 @@ def create_app():
                 )
 
                 with gr.Group():
-                    gr.Markdown("### 2. 轉錄與中英夾雜設定")
+                    gr.Markdown("### 2. 轉錄與團隊詞庫設定")
+                    glossary_status_md = gr.Markdown(format_glossary_md(init_glossary))
+                    reload_glossary_btn = gr.Button("🔄 重新同步團隊詞彙表（glossary.txt）", size="sm")
                     whisper_model = gr.Dropdown(
                         choices=["large-v3（中英夾雜最準・推薦）", "turbo（速度最快）", "medium", "small"],
                         value="large-v3（中英夾雜最準・推薦）",
@@ -1035,8 +1262,8 @@ def create_app():
                         label="原始語音語言模式",
                     )
                     context_prompt = gr.Textbox(
-                        label="✨ 常見英文單字／公司名／人名提示（大幅防止音譯錯誤！）",
-                        placeholder="例：Via, SI, API, OKR, AWS, 外包, 王經理（用逗號分隔）",
+                        label="✨ 本次會議額外補充詞彙（會與團隊 glossary.txt 自動合併！）",
+                        placeholder="例：王經理, 專案代號X（常用詞直接加到 GitHub glossary.txt 就不用每次重打）",
                         lines=2,
                     )
                     enable_proofread = gr.Checkbox(
@@ -1098,6 +1325,12 @@ def create_app():
                     with gr.Tab("⬇️ 匯出下載（MD / TXT / SRT）"):
                         gr.Markdown("可直接下載 **Markdown (`.md`)**、**純文字 (`.txt`)**，以及 **原文／中文／雙語 `.srt` 字幕檔**：")
                         export_files_out = gr.Files(label="可下載檔案清單")
+
+        reload_glossary_btn.click(
+            fn=reload_glossary_ui,
+            inputs=[],
+            outputs=[glossary_status_md],
+        )
 
         run_btn.click(
             fn=run_pipeline,

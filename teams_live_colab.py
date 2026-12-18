@@ -21,6 +21,7 @@ import subprocess
 import threading
 import time
 import wave
+from pathlib import Path
 
 import numpy as np
 import requests
@@ -35,6 +36,14 @@ from opencc import OpenCC
 OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_LLM_MODEL = os.environ.get("VOICENOTE_OLLAMA_MODEL", "qwen2.5:7b")
 DEFAULT_WHISPER_MODEL = os.environ.get("VOICENOTE_LIVE_WHISPER", "turbo")
+GLOSSARY_URL = os.environ.get(
+    "VOICENOTE_GLOSSARY_URL",
+    "https://raw.githubusercontent.com/timmy0724-svg/voicenote-team/main/glossary.txt",
+)
+GLOSSARY_EDIT_URL = os.environ.get(
+    "VOICENOTE_GLOSSARY_EDIT_URL",
+    "https://github.com/timmy0724-svg/voicenote-team/edit/main/glossary.txt",
+)
 
 cc_s2twp = OpenCC("s2twp")
 cc_tw2s = OpenCC("tw2s")
@@ -43,6 +52,190 @@ _gpu_lock = threading.Lock()
 _whisper_state = {"model": None, "name": None, "device": "未載入"}
 _runtime_diag = {"gpu_name": "偵測中", "has_cuda": False, "ollama_device": "未預熱"}
 _cuda_preloaded = False
+_glossary_cache = None
+
+
+# -------------------- Team Glossary Auto-Sync --------------------
+
+def parse_glossary_text(raw: str) -> dict:
+    """
+    Parse team glossary.txt supporting 3 simple formats:
+      1. Plain term(s):       Via
+      2. Mishearing fix:      密亞 | 維亞 => Via
+      3. Translation note:    SI = SI（系統整合商）
+    """
+    terms = []
+    replacements = []
+    notes = []
+
+    for raw_line in (raw or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=>" in line:
+            left, right = line.split("=>", 1)
+            target = right.strip()
+            if not target:
+                continue
+            terms.append(target)
+            for alias in left.split("|"):
+                src = alias.strip()
+                if src and src.lower() != target.lower():
+                    replacements.append((src, target))
+        elif "=" in line:
+            left, right = line.split("=", 1)
+            term = left.strip()
+            note = right.strip()
+            if term:
+                terms.append(term)
+                if note:
+                    notes.append(f"{term} = {note}")
+        else:
+            for item in re.split(r"[,，、;；]+", line):
+                cleaned = item.strip()
+                if cleaned:
+                    terms.append(cleaned)
+
+    seen_terms = set()
+    uniq_terms = []
+    for t in terms:
+        k = t.lower()
+        if k not in seen_terms:
+            seen_terms.add(k)
+            uniq_terms.append(t)
+
+    seen_rep = set()
+    uniq_replacements = []
+    for src, dst in replacements:
+        k = src.lower()
+        if k not in seen_rep:
+            seen_rep.add(k)
+            uniq_replacements.append((src, dst))
+    uniq_replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
+
+    seen_notes = set()
+    uniq_notes = []
+    for n in notes:
+        k = n.lower()
+        if k not in seen_notes:
+            seen_notes.add(k)
+            uniq_notes.append(n)
+
+    return {
+        "terms": uniq_terms,
+        "replacements": uniq_replacements,
+        "notes": uniq_notes,
+    }
+
+
+def apply_glossary_replacements(text: str, replacements: list[tuple[str, str]]) -> str:
+    """Apply deterministic 0ms mishearing fixes with ASCII-boundary safety for mixed CJK/English text."""
+    if not text or not replacements:
+        return text
+    out = text
+    for src, dst in replacements:
+        if not src:
+            continue
+        prefix = r"(?<![A-Za-z0-9_])" if re.match(r"^[A-Za-z0-9_]", src) else ""
+        suffix = r"(?![A-Za-z0-9_])" if re.search(r"[A-Za-z0-9_]$", src) else ""
+        pattern = prefix + re.escape(src) + suffix
+        out = re.sub(pattern, lambda _m, d=dst: d, out, flags=re.IGNORECASE)
+    return out
+
+
+def load_team_glossary(force_refresh: bool = False) -> dict:
+    """Fetch team glossary.txt from GitHub (with cache-buster) and fallback to local file."""
+    global _glossary_cache
+    if _glossary_cache is not None and not force_refresh:
+        return _glossary_cache
+
+    raw_text = ""
+    loaded_from = "尚未載入"
+
+    if GLOSSARY_URL:
+        try:
+            sep = "&" if "?" in GLOSSARY_URL else "?"
+            url = f"{GLOSSARY_URL}{sep}t={int(time.time())}"
+            resp = requests.get(url, timeout=6, headers={"Cache-Control": "no-cache"})
+            if resp.ok and resp.text.strip():
+                raw_text = resp.text
+                loaded_from = "GitHub 團隊詞庫"
+        except Exception:
+            pass
+
+    if not raw_text:
+        candidates = [Path("glossary.txt")]
+        file_ref = globals().get("__file__")
+        if file_ref:
+            candidates.append(Path(file_ref).resolve().parent / "glossary.txt")
+        for p in candidates:
+            if p.exists():
+                try:
+                    raw_text = p.read_text(encoding="utf-8")
+                    loaded_from = f"本地 ({p.name})"
+                    break
+                except Exception:
+                    pass
+
+    parsed = parse_glossary_text(raw_text)
+    loaded_at = time.strftime("%H:%M:%S")
+    n_t = len(parsed["terms"])
+    n_r = len(parsed["replacements"])
+    n_n = len(parsed["notes"])
+    if n_t or n_r or n_n:
+        summary = f"已同步 {n_t} 詞 · {n_r} 條糾正 · {n_n} 條翻法（{loaded_at}）"
+    else:
+        summary = f"未載入詞彙（{loaded_from}）"
+
+    parsed.update({
+        "loaded_from": loaded_from,
+        "loaded_at": loaded_at,
+        "summary_text": summary,
+        "edit_url": GLOSSARY_EDIT_URL,
+    })
+    _glossary_cache = parsed
+    return parsed
+
+
+def merge_live_hotwords(user_hotwords: str, glossary_terms: list[str], limit: int = 30) -> tuple[str, str]:
+    """Merge per-session hotwords with team glossary terms. Returns (space_sep_for_whisper, comma_sep_for_prompt)."""
+    tokens = []
+    if user_hotwords:
+        for item in re.split(r"[,，、;；\n]+", user_hotwords):
+            c = item.strip()
+            if c and len(c) <= 40:
+                tokens.append(c)
+    for item in glossary_terms or []:
+        c = (item or "").strip()
+        if c and len(c) <= 40:
+            tokens.append(c)
+    seen = set()
+    uniq = []
+    for t in tokens:
+        k = t.lower()
+        if k not in seen:
+            seen.add(k)
+            uniq.append(t)
+    sliced = uniq[:limit]
+    return " ".join(sliced), ", ".join(sliced[:20])
+
+
+def select_relevant_glossary_notes(text: str, notes: list[str], is_partial: bool) -> list[str]:
+    """Keep live prompt compact by prioritizing glossary notes whose term appears in the current utterance."""
+    if not notes:
+        return []
+    low = (text or "").lower()
+    matched = []
+    others = []
+    for n in notes:
+        lhs = n.split("=", 1)[0].strip().lower()
+        if lhs and lhs in low:
+            matched.append(n)
+        else:
+            others.append(n)
+    if is_partial:
+        return matched[:8]
+    return (matched + others)[:14]
 
 HALLUCINATION_PATTERNS = [
     r"^(thank you\.?|thanks for watching\.?|bye\.?|you\.?|okay\.?|yeah\.?|uh\.?|um\.?)$",
@@ -237,6 +430,7 @@ def ollama_translate_line(
     prev_context: str = "",
     is_partial: bool = False,
     multi_speaker: bool = True,
+    glossary_notes: list[str] | None = None,
 ) -> str:
     zh_label = "簡體中文" if target_zh == "zh-CN" else "繁體中文（台灣慣用語）"
     multi_rule = (
@@ -244,17 +438,20 @@ def ollama_translate_line(
         if multi_speaker
         else ""
     )
+    notes_str = "；".join(glossary_notes[:12]) if glossary_notes else ""
 
     if is_partial:
         hw_note = f"保留英文：{hotwords}。" if hotwords else ""
-        prompt = f"{hw_note}{multi_rule}直接口譯成{zh_label}（只輸出譯文，不加引號或解說）：{text}"
+        gn_note = f"術語：{notes_str}。" if notes_str else ""
+        prompt = f"{hw_note}{gn_note}{multi_rule}直接口譯成{zh_label}（只輸出譯文，不加引號或解說）：{text}"
         num_predict = 120
         timeout_sec = 12
     else:
         ctx_note = f"前文：{prev_context[-100:]}\n" if (prev_context and not multi_speaker) else ""
         hw_note = f"專有名詞保留英文：{hotwords}\n" if hotwords else ""
+        gn_note = f"指定術語翻法：{notes_str}\n" if notes_str else ""
         prompt = (
-            f"{hw_note}{ctx_note}"
+            f"{hw_note}{gn_note}{ctx_note}"
             f"翻成自然精準的「{zh_label}」，只輸出譯文本身，不要引號或解說，公司與縮寫（如 Via, SI, API）保留英文。{multi_rule}\n"
             f"原文：{text}"
         )
@@ -279,7 +476,13 @@ def ollama_translate_line(
     return convert_zh(out, target_zh)
 
 
-def ollama_summarize_live(lines: list[dict], target_zh: str, llm_model: str, hotwords: str = "") -> str:
+def ollama_summarize_live(
+    lines: list[dict],
+    target_zh: str,
+    llm_model: str,
+    hotwords: str = "",
+    glossary_notes: list[str] | None = None,
+) -> str:
     zh_label = "簡體中文" if target_zh == "zh-CN" else "繁體中文（台灣慣用語）"
     formatted = "\n".join(
         f"[{item.get('time', '')}] {item.get('original', '')}"
@@ -289,8 +492,13 @@ def ollama_summarize_live(lines: list[dict], target_zh: str, llm_model: str, hot
     if len(formatted) > 14000:
         formatted = formatted[-14000:]
     hw_note = f"專有名詞參考：{hotwords}\n" if hotwords else ""
+    gn_note = (
+        "團隊指定術語對照：\n" + "\n".join(f"- {n}" for n in glossary_notes[:30]) + "\n"
+        if glossary_notes
+        else ""
+    )
     prompt = (
-        f"{hw_note}請根據以下 Teams 即時會議紀錄，以「{zh_label}」整理成 Markdown 會議重點，固定包含這 4 個區塊：\n"
+        f"{hw_note}{gn_note}請根據以下 Teams 即時會議紀錄，以「{zh_label}」整理成 Markdown 會議重點，固定包含這 4 個區塊：\n"
         f"1. ## 會議摘要（2–4 句）\n"
         f"2. ## 關鍵討論（分點整理並標註時間）\n"
         f"3. ## 決議事項\n"
@@ -562,9 +770,20 @@ LIVE_HTML = r"""<!DOCTYPE html>
         </label>
 
         <label class="field">
-          專有名詞／英文詞彙提示（防止音譯錯字）
-          <input id="inp-hotwords" type="text" placeholder="例：Via, SI, API, OKR, Teams" />
+          本次額外詞彙提示（會與團隊 glossary.txt 自動合併）
+          <input id="inp-hotwords" type="text" placeholder="例：專案代號X, 講者人名" />
         </label>
+
+        <div class="tip-box" style="background:rgba(59,130,246,0.09); border-color:rgba(96,165,250,0.32); color:#dbeafe;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:4px;">
+            <strong>📚 團隊共用詞庫 (glossary.txt)</strong>
+            <button id="btn-reload-glossary" class="btn" type="button" style="padding:3px 8px; font-size:11.5px;">🔄 重新同步</button>
+          </div>
+          <div id="glossary-status" style="font-size:11.5px; color:#bfdbfe;">正在讀取團隊詞彙表...</div>
+          <div style="margin-top:4px; font-size:11.5px;">
+            <a id="glossary-edit-link" href="https://github.com/timmy0724-svg/voicenote-team/edit/main/glossary.txt" target="_blank" rel="noopener" style="color:#5eead4; text-decoration:underline;">✏️ 前往 GitHub 編輯詞彙表</a>（改完點「重新同步」免重啟生效）
+          </div>
+        </div>
 
         <label class="field">
           單句最長換行秒數（多人模式會自動縮短至 5 秒內切句）
@@ -637,6 +856,36 @@ LIVE_HTML = r"""<!DOCTYPE html>
       $("chk-multi").addEventListener("change", updateLangHint);
       $("sel-lang").addEventListener("change", updateLangHint);
       updateLangHint();
+
+      function renderGlossaryInfo(g) {
+        if (!g) return;
+        const preview = (g.terms_preview || []).length ? `｜詞彙：${g.terms_preview.join(", ")}` : "";
+        $("glossary-status").textContent = `${g.summary || "已同步"}${preview}`;
+        if (g.edit_url) $("glossary-edit-link").href = g.edit_url;
+      }
+
+      async function loadGlossaryStatus(forceReload = false) {
+        const btn = $("btn-reload-glossary");
+        if (forceReload) {
+          btn.disabled = true;
+          btn.textContent = "同步中...";
+        }
+        try {
+          const res = await fetch(forceReload ? "/api/reload_glossary" : "/api/glossary", {
+            method: forceReload ? "POST" : "GET",
+          });
+          if (res.ok) renderGlossaryInfo(await res.json());
+        } catch {
+          $("glossary-status").textContent = "無法讀取詞庫狀態";
+        } finally {
+          if (forceReload) {
+            btn.disabled = false;
+            btn.textContent = "🔄 重新同步";
+          }
+        }
+      }
+      $("btn-reload-glossary").addEventListener("click", () => loadGlossaryStatus(true));
+      loadGlossaryStatus(false);
 
       async function checkHealth() {
         try {
@@ -1138,6 +1387,7 @@ def index_page():
 
 @app.get("/api/health")
 def health():
+    g = load_team_glossary(force_refresh=False)
     return {
         "status": "ok",
         "gpu_name": _runtime_diag["gpu_name"],
@@ -1146,7 +1396,31 @@ def health():
         "whisper_device": _whisper_state["device"],
         "llm_model": DEFAULT_LLM_MODEL,
         "ollama_device": _runtime_diag["ollama_device"],
+        "glossary_terms": len(g.get("terms", [])),
     }
+
+
+def _glossary_payload(g: dict) -> dict:
+    return {
+        "summary": g.get("summary_text", ""),
+        "terms_count": len(g.get("terms", [])),
+        "replacements_count": len(g.get("replacements", [])),
+        "notes_count": len(g.get("notes", [])),
+        "terms_preview": g.get("terms", [])[:10],
+        "source": g.get("loaded_from", ""),
+        "loaded_at": g.get("loaded_at", ""),
+        "edit_url": g.get("edit_url", GLOSSARY_EDIT_URL),
+    }
+
+
+@app.get("/api/glossary")
+def get_glossary():
+    return _glossary_payload(load_team_glossary(force_refresh=False))
+
+
+@app.post("/api/reload_glossary")
+def reload_glossary():
+    return _glossary_payload(load_team_glossary(force_refresh=True))
 
 
 @app.post("/api/transcribe_chunk")
@@ -1177,10 +1451,13 @@ async def transcribe_chunk(
     if audio_arr.size < 4000 or float(np.sqrt(np.mean(audio_arr ** 2))) < 0.004:
         return {"original": "", "translation": "", "language": "", "is_partial": partial_mode, "high_confidence": False, "asr_ms": 0, "llm_ms": 0, "latency_ms": 0}
 
+    glossary = load_team_glossary(force_refresh=False)
+    merged_hw_space, merged_hw_comma = merge_live_hotwords(hotwords, glossary.get("terms", []))
+
     lang_arg = None if source_lang in ("auto", "zh-en", "") else source_lang
     prompt_parts = []
-    if hotwords:
-        prompt_parts.append(f"Key terms: {hotwords}.")
+    if merged_hw_comma:
+        prompt_parts.append(f"Key terms: {merged_hw_comma}.")
     if prev_context and not multi_mode:
         prompt_parts.append(prev_context[-120:])
     init_prompt = " ".join(prompt_parts).strip() or None
@@ -1202,8 +1479,8 @@ async def transcribe_chunk(
             kwargs["vad_parameters"] = {"min_silence_duration_ms": 250 if multi_mode else 300}
 
         sig_params = inspect.signature(model.transcribe).parameters
-        if hotwords and "hotwords" in sig_params:
-            kwargs["hotwords"] = hotwords
+        if merged_hw_space and "hotwords" in sig_params:
+            kwargs["hotwords"] = merged_hw_space
         kwargs = {k: v for k, v in kwargs.items() if k in sig_params}
 
         try:
@@ -1231,6 +1508,8 @@ async def transcribe_chunk(
 
     if detected_lang.startswith("zh"):
         text = convert_zh(text, target_zh)
+    if glossary.get("replacements"):
+        text = apply_glossary_replacements(text, glossary["replacements"])
 
     translation = ""
     llm_ms = 0
@@ -1242,15 +1521,17 @@ async def transcribe_chunk(
             en_words = re.findall(r"[A-Za-z]{2,}", text)
             if not detected_lang.startswith("zh") or len(en_words) >= 3:
                 t_llm = time.time()
+                rel_notes = select_relevant_glossary_notes(text, glossary.get("notes", []), is_partial=partial_mode)
                 try:
                     translation = ollama_translate_line(
                         text,
                         target_zh,
                         DEFAULT_LLM_MODEL,
-                        hotwords=hotwords,
+                        hotwords=merged_hw_comma,
                         prev_context=prev_context,
                         is_partial=partial_mode,
                         multi_speaker=multi_mode,
+                        glossary_notes=rel_notes,
                     )
                 except Exception:
                     translation = last_translation or ""
@@ -1277,15 +1558,27 @@ async def summarize_endpoint(payload: dict):
     hotwords = payload.get("hotwords") or ""
     if not lines:
         return JSONResponse({"error": "沒有可整理的逐字稿內容"}, status_code=400)
+    glossary = load_team_glossary(force_refresh=False)
+    _, merged_hw_comma = merge_live_hotwords(hotwords, glossary.get("terms", []))
     try:
-        summary_md = ollama_summarize_live(lines, target_zh, DEFAULT_LLM_MODEL, hotwords=hotwords)
+        summary_md = ollama_summarize_live(
+            lines,
+            target_zh,
+            DEFAULT_LLM_MODEL,
+            hotwords=merged_hw_comma,
+            glossary_notes=glossary.get("notes", []),
+        )
         return {"summary": summary_md}
     except Exception as exc:
         return JSONResponse({"error": str(exc)}, status_code=500)
 
 
 def launch_with_cloudflare_tunnel(port: int = 8000):
-    """Pre-warm Whisper + Ollama on GPU, verify VRAM, start Uvicorn and wait for Cloudflare DNS readiness."""
+    """Pre-warm Whisper + Ollama on GPU, sync team glossary, start Uvicorn and wait for Cloudflare DNS readiness."""
+    print("📚 [0/2] 正在從 GitHub 自動同步團隊詞彙表 (glossary.txt)...")
+    g = load_team_glossary(force_refresh=True)
+    print(f"   ✅ 團隊詞庫：{g['summary_text']}（來源：{g['loaded_from']}）")
+
     print("🔥 [1/2] 正在預熱即時語音模型 (faster-whisper turbo) 到 GPU...")
     try:
         _, dev = get_live_whisper(DEFAULT_WHISPER_MODEL)
@@ -1335,8 +1628,9 @@ def launch_with_cloudflare_tunnel(port: int = 8000):
                     time.sleep(1)
 
             print("\n" + "=" * 68)
-            print("🎉 Teams 即時滾動翻譯伺服器已啟動！（多人防混亂版・100% 免費）")
+            print("🎉 Teams 即時滾動翻譯伺服器已啟動！（多人防混亂＋團隊詞庫自動同步版）")
             print(f"   硬體診斷：{_runtime_diag['gpu_name']} ｜ Whisper: {_whisper_state['device']} ｜ Ollama: {_runtime_diag['ollama_device']}")
+            print(f"   團隊詞庫：{g['summary_text']}")
             print(f"👉 零安裝瀏覽器字幕網址（用 Chrome / Edge 開啟）：\n   {public_url}")
             print("=" * 68 + "\n", flush=True)
             break
