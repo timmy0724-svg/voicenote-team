@@ -1,9 +1,11 @@
 """
 聲影筆記 Teams 即時翻譯伺服器 — Google Colab 免費 GPU 版（$0 API 費用）
 結合 faster-whisper (turbo, 常駐 GPU) + Ollama (Qwen2.5, 常駐 GPU) + FastAPI + Cloudflare Quick Tunnel
-同時支援：
-  1. 零安裝瀏覽器即時字幕頁（Chrome / Edge 直接擷取 Windows 系統音訊，含浮動置頂子母字幕視窗）
-  2. Windows 原生 WASAPI Loopback 置頂字幕小工具（teams_live_windows.py）
+內建：
+  - 啟動時同步預熱 Whisper + Ollama 進 GPU 並檢查實際 VRAM 狀態
+  - 前端智慧防塞車自動合併（Backpressure，避免排隊飆到 6、7）與 20 秒超時保護
+  - 收音抗底噪門檻調整 ＋ 每句語音／翻譯／網路毫秒拆解診斷
+  - 支援免安裝 Chrome/Edge 置頂子母字幕視窗 與 Windows 原生 WASAPI 工具
 """
 
 import ctypes
@@ -15,11 +17,9 @@ import os
 import re
 import site
 import subprocess
-import tempfile
 import threading
 import time
 import wave
-from pathlib import Path
 
 import numpy as np
 import requests
@@ -39,12 +39,12 @@ cc_s2twp = OpenCC("s2twp")
 cc_tw2s = OpenCC("tw2s")
 
 _gpu_lock = threading.Lock()
-_whisper_state = {"model": None, "name": None, "device": None}
+_whisper_state = {"model": None, "name": None, "device": "未載入"}
+_runtime_diag = {"gpu_name": "偵測中", "has_cuda": False, "ollama_device": "未預熱"}
 _cuda_preloaded = False
 
-# Common Whisper hallucination phrases on quiet / noisy segments
 HALLUCINATION_PATTERNS = [
-    r"^(thank you\.?|thanks for watching\.?|bye\.?|you\.?)$",
+    r"^(thank you\.?|thanks for watching\.?|bye\.?|you\.?|okay\.?)$",
     r"^(請不吝點讚|感謝觀看|謝謝收看|字幕由|訂閱頻道|謝謝大家觀看|支持明鏡|amara\.org)",
     r"^[\s\.,!\?。，！？…~\-]+$",
 ]
@@ -114,17 +114,24 @@ def decode_wav_bytes_to_float32(wav_bytes: bytes) -> tuple[np.ndarray, int]:
     return audio, sr
 
 
-def get_live_whisper(model_name: str = DEFAULT_WHISPER_MODEL):
+def get_live_whisper(model_name: str = DEFAULT_WHISPER_MODEL, force_cpu: bool = False):
     """Keep Whisper warm in GPU VRAM for sub-second live caption latency."""
     import torch
     from faster_whisper import WhisperModel
 
     preload_nvidia_cuda_libs()
-    if _whisper_state["model"] is not None and _whisper_state["name"] == model_name:
+    _runtime_diag["has_cuda"] = bool(torch.cuda.is_available())
+    _runtime_diag["gpu_name"] = torch.cuda.get_device_name(0) if _runtime_diag["has_cuda"] else "CPU"
+
+    if (
+        not force_cpu
+        and _whisper_state["model"] is not None
+        and _whisper_state["name"] == model_name
+    ):
         return _whisper_state["model"], _whisper_state["device"]
 
     attempts = []
-    if torch.cuda.is_available():
+    if _runtime_diag["has_cuda"] and not force_cpu:
         attempts.append((model_name, "cuda", "int8_float16"))
         attempts.append((model_name, "cuda", "float16"))
     attempts.append((model_name, "cpu", "int8"))
@@ -140,27 +147,59 @@ def get_live_whisper(model_name: str = DEFAULT_WHISPER_MODEL):
     raise RuntimeError(f"載入即時 Whisper 模型失敗：{last_err}")
 
 
+def warm_up_ollama(llm_model: str) -> str:
+    """Pre-load Ollama model into GPU VRAM at startup and inspect /api/ps for VRAM confirmation."""
+    try:
+        requests.post(
+            f"{OLLAMA_URL}/api/chat",
+            json={
+                "model": llm_model,
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": False,
+                "keep_alive": "30m",
+                "options": {"num_predict": 1, "num_ctx": 2048},
+            },
+            timeout=90,
+        )
+        ps = requests.get(f"{OLLAMA_URL}/api/ps", timeout=5)
+        if ps.ok:
+            for m in ps.json().get("models", []):
+                vram = int(m.get("size_vram", 0) or 0)
+                total = int(m.get("size", 0) or 0)
+                if vram > 0:
+                    pct = int(round((vram / max(total, vram)) * 100))
+                    status = f"GPU ({vram / (1024**3):.1f} GB / {pct}%)"
+                    _runtime_diag["ollama_device"] = status
+                    return status
+                _runtime_diag["ollama_device"] = "CPU（未吃到顯卡！）"
+                return "CPU（未吃到顯卡！）"
+    except Exception as exc:
+        _runtime_diag["ollama_device"] = f"預熱失敗 ({exc})"
+        return _runtime_diag["ollama_device"]
+    _runtime_diag["ollama_device"] = "已就緒"
+    return "已就緒"
+
+
 def ollama_translate_line(text: str, target_zh: str, llm_model: str, hotwords: str = "", prev_context: str = "") -> str:
     zh_label = "簡體中文" if target_zh == "zh-CN" else "繁體中文（台灣慣用語）"
-    ctx_note = f"前文參考：{prev_context[-120:]}\n" if prev_context else ""
-    hw_note = f"專有名詞請保留英文：{hotwords}\n" if hotwords else ""
+    ctx_note = f"前文：{prev_context[-100:]}\n" if prev_context else ""
+    hw_note = f"專有名詞保留英文：{hotwords}\n" if hotwords else ""
     prompt = (
         f"{hw_note}{ctx_note}"
-        f"請把下面這句即時會議發言自然精準地翻成「{zh_label}」。\n"
-        f"規則：只輸出翻譯結果本身，不要加引號、解釋或前綴；公司名、產品名與常見英文縮寫（如 Via, SI, API, OKR）保留英文。\n"
+        f"翻成自然精準的「{zh_label}」，只輸出譯文本身，不要引號或解說，公司與縮寫（如 Via, SI, API）保留英文。\n"
         f"原文：{text}"
     )
     payload = {
         "model": llm_model,
         "messages": [
-            {"role": "system", "content": f"你是低延遲同步口譯員，只輸出精準流暢的{zh_label}，絕不輸出多餘說明。"},
+            {"role": "system", "content": f"你是極速同步口譯員，只輸出精準流暢的{zh_label}。"},
             {"role": "user", "content": prompt},
         ],
         "stream": False,
         "keep_alive": "30m",
-        "options": {"temperature": 0.1, "num_ctx": 2048, "num_predict": 256},
+        "options": {"temperature": 0.1, "num_ctx": 2048, "num_predict": 180},
     }
-    resp = requests.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=30)
+    resp = requests.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=22)
     if not resp.ok:
         return ""
     out = resp.json().get("message", {}).get("content", "").strip()
@@ -249,12 +288,21 @@ LIVE_HTML = r"""<!DOCTYPE html>
       gap: 10px;
     }
     .brand { display: flex; align-items: center; gap: 10px; }
-    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
     .dot.live { background: var(--danger); box-shadow: 0 0 10px var(--danger); animation: pulse 1.2s infinite; }
     .dot.ok { background: var(--success); }
+    .dot.warn { background: var(--warn); }
     @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:0.35; } }
     h1 { margin: 0; font-size: 16px; font-weight: 700; }
     .sub { font-size: 12px; color: var(--muted); }
+    .warn-banner {
+      background: rgba(239, 68, 68, 0.16);
+      border-bottom: 1px solid rgba(239, 68, 68, 0.45);
+      color: #fecaca;
+      padding: 10px 20px;
+      font-size: 13px;
+      text-align: center;
+    }
     .btn {
       display: inline-flex; align-items: center; gap: 6px;
       padding: 8px 13px; border-radius: 8px;
@@ -268,7 +316,7 @@ LIVE_HTML = r"""<!DOCTYPE html>
     .btn-danger { background: rgba(239,68,68,0.16); color: #fca5a5; border-color: rgba(239,68,68,0.4); }
     .wrap {
       max-width: 1180px; margin: 0 auto; padding: 18px 20px 36px;
-      display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 18px;
+      display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 18px;
     }
     @media (max-width: 860px) { .wrap { grid-template-columns: 1fr; } }
     .card {
@@ -279,15 +327,16 @@ LIVE_HTML = r"""<!DOCTYPE html>
       padding: 12px 16px; border-bottom: 1px solid var(--border);
       font-weight: 600; font-size: 13.5px; display: flex; justify-content: space-between; align-items: center;
     }
-    .card-b { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+    .card-b { padding: 14px 16px; display: flex; flex-direction: column; gap: 11px; }
     label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
     select, input[type="text"] {
       width: 100%; padding: 8px 10px; border-radius: 7px;
       border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px;
     }
     .row-chk { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
-    .meter-wrap { height: 8px; border-radius: 99px; background: var(--bg); overflow: hidden; }
+    .meter-wrap { position: relative; height: 9px; border-radius: 99px; background: var(--bg); overflow: hidden; }
     .meter-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.08s linear; }
+    .meter-gate { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--warn); }
     .tip-box {
       padding: 10px 12px; border-radius: 8px; background: rgba(20,184,166,0.1);
       border: 1px solid rgba(20,184,166,0.3); font-size: 12px; color: #ccfbf1; line-height: 1.55;
@@ -306,7 +355,7 @@ LIVE_HTML = r"""<!DOCTYPE html>
       padding: 10px 13px; border-radius: 9px; background: var(--subtle);
       border: 1px solid var(--border);
     }
-    .item-meta { font-size: 11.5px; color: var(--muted); font-family: monospace; margin-bottom: 4px; display: flex; justify-content: space-between; }
+    .item-meta { font-size: 11.5px; color: var(--muted); font-family: monospace; margin-bottom: 4px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
     .item-orig { font-size: 13.5px; color: #e2e8f0; }
     .item-zh { font-size: 15.5px; font-weight: 600; color: #5eead4; margin-top: 4px; }
     .summary-box {
@@ -317,12 +366,14 @@ LIVE_HTML = r"""<!DOCTYPE html>
   </style>
 </head>
 <body>
+  <div id="cpu-warn-banner" class="warn-banner hidden"></div>
+
   <header>
     <div class="brand">
       <span id="status-dot" class="dot ok"></span>
       <div>
-        <h1>聲影筆記 — Teams 即時翻譯字幕（免費 GPU 版）</h1>
-        <div id="status-sub" class="sub">Colab T4 GPU 就緒・支援 Windows Teams 桌面版系統音訊即時擷取</div>
+        <h1>聲影筆記 — Teams 即時翻譯字幕（智慧防塞車版）</h1>
+        <div id="status-sub" class="sub">正在檢查 Colab GPU 與模型狀態...</div>
       </div>
     </div>
     <div style="display:flex; gap:8px; flex-wrap:wrap;">
@@ -344,9 +395,9 @@ LIVE_HTML = r"""<!DOCTYPE html>
         <div class="tip-box">
           <strong>Windows 擷取 Teams 桌面版聲音步驟：</strong><br>
           1. 點下方「開始擷取 Teams 聲音」<br>
-          2. 在跳出視窗選 <strong>「整個螢幕 (Entire Screen)」</strong><br>
+          2. 選 <strong>「整個螢幕 (Entire Screen)」</strong><br>
           3. <strong>務必勾選左下角「同時分享系統音訊」</strong> → 按分享<br>
-          （本頁會立刻停用畫面、只收聲音，絕不錄製螢幕！）
+          （會立即關閉畫面、只收聲音，並自動合併語句防塞車）
         </div>
 
         <button id="btn-start" class="btn btn-primary" type="button" style="justify-content:center; padding:11px;">
@@ -358,11 +409,23 @@ LIVE_HTML = r"""<!DOCTYPE html>
 
         <div>
           <div style="display:flex; justify-content:space-between; font-size:12px; color:var(--muted); margin-bottom:4px;">
-            <span>即時音量偵測</span>
+            <span>即時音量（橘線為收音門檻）</span>
             <span id="vad-state">待機中</span>
           </div>
-          <div class="meter-wrap"><div id="meter-fill" class="meter-fill"></div></div>
+          <div class="meter-wrap">
+            <div id="meter-fill" class="meter-fill"></div>
+            <div id="meter-gate" class="meter-gate" style="left:10%;"></div>
+          </div>
         </div>
+
+        <label class="field">
+          收音抗底噪門檻（沒人說話時橘線若一直被超過請調高）
+          <select id="sel-gate">
+            <option value="0.008">高靈敏（安靜耳機環境）</option>
+            <option value="0.015" selected>標準抗底噪（推薦）</option>
+            <option value="0.028">強抗底噪（喇叭外放／較嘈雜）</option>
+          </select>
+        </label>
 
         <label class="row-chk">
           <input id="chk-mic" type="checkbox" />
@@ -423,12 +486,15 @@ LIVE_HTML = r"""<!DOCTYPE html>
   <script>
     (() => {
       const TARGET_SR = 16000;
+      const MAX_IN_FLIGHT = 1;       // Single-lane smart backpressure: merges new speech locally while waiting
+      const MAX_BUFFER_SEC = 12.0;   // Cap local merged buffer during very slow networks
+
       let running = false;
       let audioCtx = null;
       let streams = [];
       let processor = null;
       let pcmChunks = [];
-      let speechSamples = 0;
+      let bufferedSamples = 0;
       let silenceMs = 0;
       let hasSpeech = false;
       let inFlight = 0;
@@ -436,8 +502,38 @@ LIVE_HTML = r"""<!DOCTYPE html>
       let startTimeMs = 0;
       let records = [];
       let pipWin = null;
+      let hwSummary = "";
 
       const $ = (id) => document.getElementById(id);
+
+      function updateGateMarker() {
+        const gate = parseFloat($("sel-gate").value || "0.015");
+        const pct = Math.min(95, Math.max(3, Math.round(gate * 650)));
+        $("meter-gate").style.left = `${pct}%`;
+      }
+      $("sel-gate").addEventListener("change", updateGateMarker);
+      updateGateMarker();
+
+      async function checkHealth() {
+        try {
+          const res = await fetch("/api/health");
+          if (!res.ok) return;
+          const h = await res.json();
+          hwSummary = `${h.gpu_name} ｜ Whisper: ${h.whisper_device} ｜ Ollama: ${h.ollama_device}`;
+          $("status-sub").textContent = `就緒・${hwSummary}`;
+
+          const isCpu = !h.has_cuda || String(h.whisper_device).includes("cpu") || String(h.ollama_device).includes("CPU");
+          if (isCpu) {
+            const banner = $("cpu-warn-banner");
+            banner.textContent = `⚠️ 偵測到您的 Colab 部分引擎正在使用 CPU（${hwSummary}），即時翻譯會明顯變慢！請回 Colab 上方確認「執行階段 → 變更執行階段類型 → T4 GPU」後重跑步驟 1 與 2B。`;
+            banner.classList.remove("hidden");
+            $("status-dot").className = "dot warn";
+          }
+        } catch {
+          $("status-sub").textContent = "已連線至 Colab 即時翻譯伺服器";
+        }
+      }
+      checkHealth();
 
       function fmtClock(sec) {
         const s = Math.max(0, Math.floor(sec));
@@ -504,19 +600,19 @@ LIVE_HTML = r"""<!DOCTYPE html>
         if (pz) pz.textContent = zh || orig || "";
       }
 
-      function appendRecord(orig, zh, lang, elapsedSec, durationSec, latencyMs) {
+      function appendRecord(orig, zh, lang, elapsedSec, durationSec, diagText, totalMs) {
         const timeStr = fmtClock(elapsedSec);
         const rec = { time: timeStr, startSec: elapsedSec, endSec: elapsedSec + durationSec, original: orig, translation: zh, lang };
         records.push(rec);
         $("live-orig").textContent = orig;
         $("live-zh").textContent = zh || orig;
-        $("latency-badge").textContent = `${latencyMs} ms`;
+        $("latency-badge").textContent = `${totalMs} ms`;
         updatePip(orig, zh);
 
         const div = document.createElement("div");
         div.className = "item";
         div.innerHTML = `
-          <div class="item-meta"><span>[${timeStr}] ${lang || ""}</span><span>${latencyMs} ms</span></div>
+          <div class="item-meta"><span>[${timeStr}] ${lang || ""}</span><span>${diagText}</span></div>
           <div class="item-orig"></div>
           ${zh && zh !== orig ? `<div class="item-zh"></div>` : ""}
         `;
@@ -538,39 +634,66 @@ LIVE_HTML = r"""<!DOCTYPE html>
         fd.append("prev_context", prevContext.slice(-150));
 
         inFlight++;
-        $("vad-state").textContent = `翻譯運算中（排隊 ${inFlight}）...`;
+        $("vad-state").textContent = "翻譯運算中...";
+        const clientT0 = performance.now();
+        const abortCtrl = new AbortController();
+        const timeoutId = setTimeout(() => abortCtrl.abort(), 20000);
+
         try {
-          const res = await fetch("/api/transcribe_chunk", { method: "POST", body: fd });
+          const res = await fetch("/api/transcribe_chunk", {
+            method: "POST",
+            body: fd,
+            signal: abortCtrl.signal,
+          });
           if (!res.ok) return;
           const data = await res.json();
+          const totalMs = Math.round(performance.now() - clientT0);
           if (data.original) {
+            const asrMs = data.asr_ms || 0;
+            const llmMs = data.llm_ms || 0;
+            const netMs = Math.max(0, totalMs - (data.latency_ms || (asrMs + llmMs)));
+            const diagText = `語音 ${asrMs}ms · 翻譯 ${llmMs}ms · 網路 ${netMs}ms`;
             prevContext = (prevContext + " " + data.original).slice(-240);
-            appendRecord(data.original, data.translation || "", data.language || "", chunkStartSec, durationSec, data.latency_ms || 0);
+            appendRecord(data.original, data.translation || "", data.language || "", chunkStartSec, durationSec, diagText, totalMs);
           }
         } catch (err) {
-          console.error(err);
+          if (err?.name === "AbortError") {
+            $("vad-state").textContent = "網路逾時已自動跳過，繼續聆聽...";
+          } else {
+            console.error(err);
+          }
         } finally {
+          clearTimeout(timeoutId);
           inFlight = Math.max(0, inFlight - 1);
-          if (running && inFlight === 0) $("vad-state").textContent = "聆聽中...";
+          // Immediately flush any merged speech waiting in local buffer!
+          if (running && inFlight < MAX_IN_FLIGHT && hasSpeech && bufferedSamples / TARGET_SR >= 1.1) {
+            flushBuffer();
+          } else if (running && inFlight === 0) {
+            $("vad-state").textContent = "聆聽中...";
+          }
         }
       }
 
-      function flushBuffer() {
+      function flushBuffer(force = false) {
         if (!pcmChunks.length || !hasSpeech) {
           pcmChunks = [];
-          speechSamples = 0;
+          bufferedSamples = 0;
           silenceMs = 0;
           hasSpeech = false;
           return;
         }
-        const totalSamples = pcmChunks.reduce((a, b) => a + b.length, 0);
-        const durSec = totalSamples / TARGET_SR;
+        if (!force && inFlight >= MAX_IN_FLIGHT) {
+          // Backpressure active: keep merging locally instead of piling up 6-7 concurrent requests!
+          $("vad-state").textContent = "翻譯中（下句已自動合併待送）";
+          return;
+        }
+        const durSec = bufferedSamples / TARGET_SR;
         if (durSec < 0.7) return;
         const copy = pcmChunks;
         const chunkEndSec = (Date.now() - startTimeMs) / 1000;
         const chunkStartSec = Math.max(0, chunkEndSec - durSec);
         pcmChunks = [];
-        speechSamples = 0;
+        bufferedSamples = 0;
         silenceMs = 0;
         hasSpeech = false;
         sendChunk(copy, chunkStartSec, durSec);
@@ -589,7 +712,6 @@ LIVE_HTML = r"""<!DOCTYPE html>
             alert("沒有偵測到系統音訊！請在分享視窗選「整個螢幕」並務必勾選左下角「同時分享系統音訊」。");
             return;
           }
-          // Stop video track immediately so zero screen video is captured
           dispStream.getVideoTracks().forEach((t) => t.stop());
           streams = [dispStream];
 
@@ -617,14 +739,14 @@ LIVE_HTML = r"""<!DOCTYPE html>
           running = true;
           startTimeMs = Date.now();
           pcmChunks = [];
-          speechSamples = 0;
+          bufferedSamples = 0;
           silenceMs = 0;
           hasSpeech = false;
 
           $("btn-start").classList.add("hidden");
           $("btn-stop").classList.remove("hidden");
           $("status-dot").className = "dot live";
-          $("status-sub").textContent = "即時擷取 Teams 聲音與翻譯中...";
+          $("status-sub").textContent = `即時擷取翻譯中・${hwSummary}`;
           $("vad-state").textContent = "聆聽中...";
 
           audioTracks[0].addEventListener("ended", stopCapture);
@@ -641,25 +763,32 @@ LIVE_HTML = r"""<!DOCTYPE html>
             $("meter-fill").style.width = `${pct}%`;
 
             const frameMs = (down.length / TARGET_SR) * 1000;
+            const gate = parseFloat($("sel-gate").value || "0.015");
             const maxChunkSec = parseFloat($("sel-chunk").value || "5.0");
 
-            if (rms > 0.008) {
+            if (rms > gate) {
               hasSpeech = true;
               silenceMs = 0;
               pcmChunks.push(down);
-              speechSamples += down.length;
+              bufferedSamples += down.length;
               if (inFlight === 0) $("vad-state").textContent = "偵測到人聲...";
             } else if (hasSpeech) {
               pcmChunks.push(down);
+              bufferedSamples += down.length;
               silenceMs += frameMs;
-              const bufferedSec = pcmChunks.reduce((a, b) => a + b.length, 0) / TARGET_SR;
+              const bufferedSec = bufferedSamples / TARGET_SR;
               if (silenceMs >= 650 && bufferedSec >= 1.3) {
                 flushBuffer();
               }
             }
 
-            const totalBufferedSec = pcmChunks.reduce((a, b) => a + b.length, 0) / TARGET_SR;
-            if (hasSpeech && totalBufferedSec >= maxChunkSec) {
+            // Cap local buffer size if network stalls severely so memory stays tiny
+            while (bufferedSamples / TARGET_SR > MAX_BUFFER_SEC && pcmChunks.length > 1) {
+              const dropped = pcmChunks.shift();
+              bufferedSamples -= dropped.length;
+            }
+
+            if (hasSpeech && bufferedSamples / TARGET_SR >= maxChunkSec) {
               flushBuffer();
             }
           };
@@ -670,7 +799,7 @@ LIVE_HTML = r"""<!DOCTYPE html>
 
       function stopCapture() {
         if (!running) return;
-        flushBuffer();
+        flushBuffer(true);
         running = false;
         try { processor?.disconnect(); } catch {}
         try { audioCtx?.close(); } catch {}
@@ -802,7 +931,15 @@ def index_page():
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "whisper": DEFAULT_WHISPER_MODEL, "llm": DEFAULT_LLM_MODEL}
+    return {
+        "status": "ok",
+        "gpu_name": _runtime_diag["gpu_name"],
+        "has_cuda": _runtime_diag["has_cuda"],
+        "whisper_model": DEFAULT_WHISPER_MODEL,
+        "whisper_device": _whisper_state["device"],
+        "llm_model": DEFAULT_LLM_MODEL,
+        "ollama_device": _runtime_diag["ollama_device"],
+    }
 
 
 @app.post("/api/transcribe_chunk")
@@ -817,7 +954,7 @@ async def transcribe_chunk(
     t0 = time.time()
     wav_bytes = await audio.read()
     if len(wav_bytes) < 2000:
-        return {"original": "", "translation": "", "language": "", "latency_ms": 0}
+        return {"original": "", "translation": "", "language": "", "asr_ms": 0, "llm_ms": 0, "latency_ms": 0}
 
     try:
         audio_arr, _ = decode_wav_bytes_to_float32(wav_bytes)
@@ -825,7 +962,7 @@ async def transcribe_chunk(
         return JSONResponse({"error": f"音訊解碼失敗：{exc}"}, status_code=400)
 
     if audio_arr.size < 4000 or float(np.sqrt(np.mean(audio_arr ** 2))) < 0.004:
-        return {"original": "", "translation": "", "language": "", "latency_ms": 0}
+        return {"original": "", "translation": "", "language": "", "asr_ms": 0, "llm_ms": 0, "latency_ms": 0}
 
     lang_arg = None if source_lang in ("auto", "zh-en", "") else source_lang
     prompt_parts = []
@@ -835,6 +972,7 @@ async def transcribe_chunk(
         prompt_parts.append(prev_context[-120:])
     init_prompt = " ".join(prompt_parts).strip() or None
 
+    t_asr = time.time()
     with _gpu_lock:
         model, _ = get_live_whisper(DEFAULT_WHISPER_MODEL)
         kwargs = {
@@ -848,26 +986,43 @@ async def transcribe_chunk(
         if hotwords and "hotwords" in inspect.signature(model.transcribe).parameters:
             kwargs["hotwords"] = hotwords
 
-        segs, info = model.transcribe(audio_arr, **kwargs)
-        detected_lang = getattr(info, "language", "") or ""
-        text = " ".join((s.text or "").strip() for s in segs if (s.text or "").strip()).strip()
+        try:
+            segs, info = model.transcribe(audio_arr, **kwargs)
+            detected_lang = getattr(info, "language", "") or ""
+            text = " ".join((s.text or "").strip() for s in segs if (s.text or "").strip()).strip()
+        except Exception:
+            # Safe fallback to CPU if CUDA/cuDNN fails mid-transcribe
+            model, _ = get_live_whisper(DEFAULT_WHISPER_MODEL, force_cpu=True)
+            segs, info = model.transcribe(audio_arr, **kwargs)
+            detected_lang = getattr(info, "language", "") or ""
+            text = " ".join((s.text or "").strip() for s in segs if (s.text or "").strip()).strip()
+    asr_ms = int((time.time() - t_asr) * 1000)
 
     if is_hallucination(text):
-        return {"original": "", "translation": "", "language": detected_lang, "latency_ms": int((time.time() - t0) * 1000)}
+        return {
+            "original": "",
+            "translation": "",
+            "language": detected_lang,
+            "asr_ms": asr_ms,
+            "llm_ms": 0,
+            "latency_ms": int((time.time() - t0) * 1000),
+        }
 
     if detected_lang.startswith("zh"):
         text = convert_zh(text, target_zh)
 
     translation = ""
+    llm_ms = 0
     want_translate = translate.lower() == "true"
     if want_translate:
-        # Only call LLM if non-Chinese or contains substantial English
         en_words = re.findall(r"[A-Za-z]{2,}", text)
         if not detected_lang.startswith("zh") or len(en_words) >= 3:
+            t_llm = time.time()
             try:
                 translation = ollama_translate_line(text, target_zh, DEFAULT_LLM_MODEL, hotwords=hotwords, prev_context=prev_context)
             except Exception:
                 translation = ""
+            llm_ms = int((time.time() - t_llm) * 1000)
         else:
             translation = text
 
@@ -875,6 +1030,8 @@ async def transcribe_chunk(
         "original": text,
         "translation": translation,
         "language": detected_lang,
+        "asr_ms": asr_ms,
+        "llm_ms": llm_ms,
         "latency_ms": int((time.time() - t0) * 1000),
     }
 
@@ -894,15 +1051,18 @@ async def summarize_endpoint(payload: dict):
 
 
 def launch_with_cloudflare_tunnel(port: int = 8000):
-    """Pre-warm Whisper + Ollama on GPU, start Uvicorn and Cloudflare Quick Tunnel."""
-    print("🔥 正在預熱即時語音模型 (faster-whisper turbo) 到 GPU，確保字幕 1–2 秒內出字...")
+    """Pre-warm Whisper + Ollama on GPU, verify VRAM usage, start Uvicorn and Cloudflare Quick Tunnel."""
+    print("🔥 [1/2] 正在預熱即時語音模型 (faster-whisper turbo) 到 GPU...")
     try:
         _, dev = get_live_whisper(DEFAULT_WHISPER_MODEL)
-        print(f"   ✅ Whisper 即時模型就緒：{DEFAULT_WHISPER_MODEL} ({dev})")
+        print(f"   ✅ Whisper 就緒：{DEFAULT_WHISPER_MODEL} ({dev})")
     except Exception as e:
-        print(f"   ⚠️ Whisper 預熱略過（將於首次收到音訊時載入）：{e}")
+        print(f"   ⚠️ Whisper 預熱略過：{e}")
 
-    # Install cloudflared if missing
+    print(f"🔥 [2/2] 正在預熱翻譯模型 ({DEFAULT_LLM_MODEL}) 到 GPU（消除第一句冷啟動卡頓）...")
+    ollama_dev = warm_up_ollama(DEFAULT_LLM_MODEL)
+    print(f"   ✅ Ollama 狀態：{DEFAULT_LLM_MODEL} → {ollama_dev}")
+
     cf_bin = "/usr/local/bin/cloudflared"
     if not os.path.exists(cf_bin):
         print("🌐 正在下載免費 Cloudflare Quick Tunnel（免註冊、自動 HTTPS）...")
@@ -912,7 +1072,6 @@ def launch_with_cloudflare_tunnel(port: int = 8000):
             check=True,
         )
 
-    # Start Uvicorn in background thread
     server_thread = threading.Thread(
         target=lambda: uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning"),
         daemon=True,
@@ -920,7 +1079,6 @@ def launch_with_cloudflare_tunnel(port: int = 8000):
     server_thread.start()
     time.sleep(2)
 
-    # Start Cloudflare Quick Tunnel and extract public HTTPS URL
     proc = subprocess.Popen(
         [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
         stdout=subprocess.PIPE,
@@ -934,7 +1092,8 @@ def launch_with_cloudflare_tunnel(port: int = 8000):
         if m:
             public_url = m.group(1)
             print("\n" + "=" * 68)
-            print("🎉 Teams 即時翻譯伺服器已啟動！（100% 免費・零 API 費用）")
+            print("🎉 Teams 即時翻譯伺服器已啟動！（智慧防塞車版・100% 免費）")
+            print(f"   硬體診斷：{_runtime_diag['gpu_name']} ｜ Whisper: {_whisper_state['device']} ｜ Ollama: {_runtime_diag['ollama_device']}")
             print(f"👉 零安裝瀏覽器字幕網址（用 Chrome / Edge 開啟）：\n   {public_url}")
             print("👉 若使用 Windows 桌面置頂小工具，請將上面網址貼入工具中即可！")
             print("=" * 68 + "\n", flush=True)
@@ -943,7 +1102,6 @@ def launch_with_cloudflare_tunnel(port: int = 8000):
     if not public_url:
         raise RuntimeError("無法取得 Cloudflare Tunnel 公開網址，請重新執行此儲存格。")
 
-    # Keep Colab cell alive until user clicks Stop
     try:
         while proc.poll() is None:
             time.sleep(2)
