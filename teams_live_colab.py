@@ -250,19 +250,55 @@ def preload_nvidia_cuda_libs():
         return
     _cuda_preloaded = True
     try:
-        roots = list(site.getsitepackages()) + ["/usr/local/lib", "/usr/lib/x86_64-linux-gnu"]
+        roots = list(site.getsitepackages())
+        try:
+            user_site = site.getusersitepackages()
+            if user_site:
+                roots.append(user_site)
+        except Exception:
+            pass
+
         lib_dirs = []
+        try:
+            import torch
+            torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+            if os.path.isdir(torch_lib):
+                lib_dirs.append(torch_lib)
+        except Exception:
+            pass
+
         for r in roots:
-            for sub in ("nvidia/cudnn/lib", "nvidia/cublas/lib", "nvidia/cuda_runtime/lib"):
+            for sub in ("nvidia/cudnn/lib", "nvidia/cublas/lib", "nvidia/cuda_runtime/lib", "torch/lib"):
                 d = os.path.join(r, sub)
                 if os.path.isdir(d):
                     lib_dirs.append(d)
+
+        for sys_dir in ("/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib", "/usr/local/lib", "/usr/lib/x86_64-linux-gnu"):
+            if os.path.isdir(sys_dir):
+                lib_dirs.append(sys_dir)
+
+        lib_dirs = list(dict.fromkeys(lib_dirs))
         if lib_dirs:
             cur = os.environ.get("LD_LIBRARY_PATH", "")
             os.environ["LD_LIBRARY_PATH"] = ":".join(lib_dirs + ([cur] if cur else []))
+            patterns = (
+                "libcudnn.so.9*",
+                "libcudnn_ops.so.9*",
+                "libcudnn_cnn.so.9*",
+                "libcudnn.so*",
+                "libcudnn_ops.so*",
+                "libcudnn_cnn.so*",
+                "libcublasLt.so*",
+                "libcublas.so*",
+            )
+            seen_so = set()
             for d in lib_dirs:
-                for pat in ("libcudnn_ops.so*", "libcudnn_cnn.so*", "libcudnn.so*", "libcublas.so*", "libcublasLt.so*"):
+                for pat in patterns:
                     for so_path in sorted(glob.glob(os.path.join(d, pat))):
+                        real = os.path.realpath(so_path)
+                        if real in seen_so:
+                            continue
+                        seen_so.add(real)
                         try:
                             ctypes.CDLL(so_path, mode=ctypes.RTLD_GLOBAL)
                         except OSError:

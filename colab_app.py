@@ -193,29 +193,71 @@ def load_team_glossary(force_refresh: bool = False) -> dict:
 
 
 def preload_nvidia_cuda_libs():
-    """Preload PyTorch-bundled cuDNN / cuBLAS .so libraries so CTranslate2 finds them on Colab T4."""
+    """Preload cuDNN / cuBLAS .so libraries from PyTorch, nvidia pip wheels, and system CUDA dirs so CTranslate2 uses T4 GPU reliably."""
     global _cuda_libs_preloaded
     if _cuda_libs_preloaded:
         return
     _cuda_libs_preloaded = True
     try:
-        search_roots = list(site.getsitepackages()) + ["/usr/local/lib", "/usr/lib/x86_64-linux-gnu"]
+        search_roots = list(site.getsitepackages())
+        try:
+            user_site = site.getusersitepackages()
+            if user_site:
+                search_roots.append(user_site)
+        except Exception:
+            pass
+
         lib_dirs = []
+        try:
+            import torch
+            torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+            if os.path.isdir(torch_lib):
+                lib_dirs.append(torch_lib)
+        except Exception:
+            pass
+
         for root in search_roots:
-            for sub in ("nvidia/cudnn/lib", "nvidia/cublas/lib", "nvidia/cuda_runtime/lib"):
+            for sub in ("nvidia/cudnn/lib", "nvidia/cublas/lib", "nvidia/cuda_runtime/lib", "torch/lib"):
                 d = os.path.join(root, sub)
                 if os.path.isdir(d):
                     lib_dirs.append(d)
+
+        for sys_dir in ("/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib", "/usr/local/lib", "/usr/lib/x86_64-linux-gnu"):
+            if os.path.isdir(sys_dir):
+                lib_dirs.append(sys_dir)
+
+        # Deduplicate preserving priority order
+        lib_dirs = list(dict.fromkeys(lib_dirs))
         if lib_dirs:
             cur_ld = os.environ.get("LD_LIBRARY_PATH", "")
             os.environ["LD_LIBRARY_PATH"] = ":".join(lib_dirs + ([cur_ld] if cur_ld else []))
+            loaded = []
+            # Load base cuDNN/cuBLAS libs before dependent ops/cnn libs
+            patterns = (
+                "libcudnn.so.9*",
+                "libcudnn_ops.so.9*",
+                "libcudnn_cnn.so.9*",
+                "libcudnn.so*",
+                "libcudnn_ops.so*",
+                "libcudnn_cnn.so*",
+                "libcublasLt.so*",
+                "libcublas.so*",
+            )
+            seen_so = set()
             for d in lib_dirs:
-                for pattern in ("libcudnn_ops.so*", "libcudnn_cnn.so*", "libcudnn.so*", "libcublas.so*", "libcublasLt.so*"):
+                for pattern in patterns:
                     for so_path in sorted(glob.glob(os.path.join(d, pattern))):
+                        real = os.path.realpath(so_path)
+                        if real in seen_so:
+                            continue
+                        seen_so.add(real)
                         try:
                             ctypes.CDLL(so_path, mode=ctypes.RTLD_GLOBAL)
+                            loaded.append(os.path.basename(so_path))
                         except OSError:
                             pass
+            if loaded:
+                print(f"⚡ 已預載 CUDA/cuDNN 函式庫：{', '.join(dict.fromkeys(loaded[:8]))}", flush=True)
     except Exception:
         pass
 
@@ -432,6 +474,33 @@ MODEL_ALIAS_MAP = {
 }
 
 
+def unload_ollama_vram():
+    """Release any GPU-resident Ollama LLM before loading Whisper large-v3 so T4 VRAM stays clean."""
+    try:
+        ps = requests.get(f"{OLLAMA_URL}/api/ps", timeout=2)
+        if ps.ok:
+            for m in ps.json().get("models", []):
+                name = m.get("name") or m.get("model")
+                if name:
+                    try:
+                        requests.post(
+                            f"{OLLAMA_URL}/api/generate",
+                            json={"model": name, "prompt": "", "keep_alive": 0, "stream": False},
+                            timeout=5,
+                        )
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def unload_whisper_model():
     if _whisper_cache["model"] is not None:
         _whisper_cache["model"] = None
@@ -455,13 +524,20 @@ def _run_whisper_pass(
     init_prompt: str,
     hotwords_str: str,
     target_zh: str,
+    progress_cb=None,
 ):
     from faster_whisper import WhisperModel
 
     unload_whisper_model()
+    audio_dur = max(float(len(audio_array)) / 16000.0, 1.0)
+    engine_tag = f"{model_id}｜{device}/{compute_type}"
+    if progress_cb:
+        progress_cb(0.01, f"2/5 [{engine_tag}] 載入語音模型中...")
+
     model = WhisperModel(model_id, device=device, compute_type=compute_type)
     _whisper_cache.update({"name": model_id, "model": model, "device": device})
 
+    sig_params = inspect.signature(model.transcribe).parameters
     transcribe_kwargs = {
         "language": lang_arg,
         "vad_filter": True,
@@ -469,33 +545,47 @@ def _run_whisper_pass(
         "initial_prompt": init_prompt or None,
         "beam_size": 5,
         "condition_on_previous_text": False,
+        "no_speech_threshold": 0.6,
+        "compression_ratio_threshold": 2.4,
     }
-    if hotwords_str and "hotwords" in inspect.signature(model.transcribe).parameters:
+    if hotwords_str and "hotwords" in sig_params:
         transcribe_kwargs["hotwords"] = hotwords_str
+    transcribe_kwargs = {k: v for k, v in transcribe_kwargs.items() if k in sig_params}
 
     raw_segments, info = model.transcribe(audio_array, **transcribe_kwargs)
+    total_dur = max(float(getattr(info, "duration", 0.0) or audio_dur), 1.0)
+    detected_lang = getattr(info, "language", "unknown") or "unknown"
+    print(f"🎙️ Whisper 啟動：[{engine_tag}]，長度 {format_hms(total_dur)}，偵測語言 {detected_lang}", flush=True)
+    if progress_cb:
+        progress_cb(0.03, f"2/5 [{engine_tag}] 轉錄中 00:00:00 / {format_hms(total_dur)} (0%)...")
 
     segments = []
-    detected_lang = getattr(info, "language", "unknown") or "unknown"
+    last_ui_ts = 0.0
     for seg in raw_segments:
         text = (seg.text or "").strip()
-        if not text:
-            continue
-        if detected_lang.startswith("zh") or lang_arg == "zh":
-            text = convert_chinese_script(text, target_zh)
-        segments.append({
-            "start_sec": float(seg.start),
-            "end_sec": float(seg.end),
-            "start": format_hms(seg.start),
-            "end": format_hms(seg.end),
-            "speaker": "講者",
-            "text": text,
-            "translation": "",
-        })
+        if text:
+            if detected_lang.startswith("zh") or lang_arg == "zh":
+                text = convert_chinese_script(text, target_zh)
+            segments.append({
+                "start_sec": float(seg.start),
+                "end_sec": float(seg.end),
+                "start": format_hms(seg.start),
+                "end": format_hms(seg.end),
+                "speaker": "講者",
+                "text": text,
+                "translation": "",
+            })
+        now = time.time()
+        if progress_cb and (now - last_ui_ts >= 0.6 or len(segments) == 1):
+            last_ui_ts = now
+            frac = min(0.99, max(0.03, float(seg.end) / total_dur))
+            progress_cb(
+                frac,
+                f"2/5 [{engine_tag}] 轉錄中 {format_hms(seg.end)} / {format_hms(total_dur)} ({int(frac * 100)}%)...",
+            )
 
-    duration = float(getattr(info, "duration", 0.0) or (len(audio_array) / 16000.0))
     unload_whisper_model()
-    return segments, detected_lang, duration
+    return segments, detected_lang, total_dur
 
 
 def transcribe_audio(
@@ -506,10 +596,12 @@ def transcribe_audio(
     target_zh: str,
     file_name: str = "",
     glossary: dict | None = None,
+    progress_cb=None,
 ):
     import torch
 
     preload_nvidia_cuda_libs()
+    unload_ollama_vram()
     audio_array = load_wav_16k_float32(wav_path)
     if audio_array.size == 0:
         raise RuntimeError("音軌為空，請確認上傳的檔案包含有效聲音。")
@@ -540,21 +632,34 @@ def transcribe_audio(
     else:
         init_prompt = combined_hint_terms
 
+    has_cuda = bool(torch.cuda.is_available())
     attempts = []
-    if torch.cuda.is_available():
+    if has_cuda:
         attempts.append((model_id, "cuda", "float16"))
         attempts.append((model_id, "cuda", "int8_float16"))
+        attempts.append((model_id, "cuda", "int8"))
         if model_id == "turbo":
             attempts.append(("deepdml/faster-whisper-large-v3-turbo-ct2", "cuda", "float16"))
-    attempts.append((model_id, "cpu", "int8"))
-    if model_id in ("turbo", "large-v3"):
-        attempts.append(("medium", "cpu", "int8"))
+    else:
+        if progress_cb:
+            progress_cb(0.0, "⚠️ 偵測不到 GPU，將以 CPU 模式轉錄（速度較慢，強烈建議切換 Colab T4 GPU）...")
+        attempts.append((model_id, "cpu", "int8"))
+        if model_id in ("turbo", "large-v3"):
+            attempts.append(("medium", "cpu", "int8"))
 
     last_err = None
     for mid, dev, ctype in attempts:
         try:
             segs, lang, dur = _run_whisper_pass(
-                audio_array, mid, dev, ctype, lang_arg, init_prompt, hotwords_str, target_zh
+                audio_array,
+                mid,
+                dev,
+                ctype,
+                lang_arg,
+                init_prompt,
+                hotwords_str,
+                target_zh,
+                progress_cb=progress_cb,
             )
             if g_replacements:
                 for seg in segs:
@@ -562,9 +667,15 @@ def transcribe_audio(
             return segs, lang, dur, f"{mid} ({dev}/{ctype})"
         except Exception as exc:
             last_err = exc
+            print(f"⚠️ Whisper 嘗試失敗 [{mid}｜{dev}/{ctype}]：{exc}", flush=True)
             unload_whisper_model()
             continue
 
+    if has_cuda:
+        raise RuntimeError(
+            f"偵測到 T4 GPU 但 Whisper CUDA 啟動失敗（已阻止靜默退回極慢的 CPU 模式）：{last_err}\n"
+            f"👉 請先重新執行「步驟 1」（自動補齊 cuDNN 9 函式庫），或重啟執行階段後重跑步驟 1 → 2A。"
+        )
     raise RuntimeError(f"語音轉錄失敗：{last_err}")
 
 
@@ -1117,7 +1228,7 @@ def create_app():
             progress(0.06, desc="1/5 正在抽取音軌（支援所有錄音／錄影格式）...")
             wav_path = extract_wav_16k(file_path)
 
-            progress(0.18, desc=f"2/5 正在使用 faster-whisper ({whisper_model}) 產生中英原樣逐字稿...")
+            progress(0.15, desc=f"2/5 準備啟動 faster-whisper ({whisper_model})...")
             segments, detected_lang, duration_sec, used_whisper = transcribe_audio(
                 wav_path,
                 whisper_model,
@@ -1126,6 +1237,7 @@ def create_app():
                 target_zh,
                 file_name=file_name,
                 glossary=glossary,
+                progress_cb=lambda frac, msg: progress(0.15 + 0.23 * frac, desc=msg),
             )
             if not segments:
                 return None, "⚠️ 檔案中未偵測到清晰語音，請確認錄音音量或更換檔案。", "", "", None, ""
